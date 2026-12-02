@@ -77,8 +77,10 @@ Formatos:
 
 - **Nomes e termos do áudio:** o campo opcional (ex.: "Ana Souza, licitação, CNPJ") é passado à IA
   como dica, para ela escrever corretamente nomes próprios, siglas e termos técnicos.
-- **Continuidade:** o fim do trecho anterior (e da parte anterior) é passado como contexto para o
-  próximo trecho — melhora pontuação, nomes e concordância entre os cortes.
+- **Continuidade:** nas qualidades Rápida e Equilibrada, o fim do trecho anterior (e da parte
+  anterior) é passado como contexto para o próximo trecho — nos testes, isso evitou que esses
+  modelos pulassem frases. Na Máxima, cada trecho é ouvido sem o texto anterior: nos testes com fala
+  espontânea, o contexto deixava esse modelo um pouco menos fiel.
 - **Detector de voz:** trechos sem fala (música, silêncio, ruído) são pulados ou neutralizados; é aí
   que a IA costuma "inventar" frases. O detector analisa blocos de 10 s que se sobrepõem pela
   metade (uma palavra na borda de um bloco fica no meio de outro), e trechos claramente mais altos

@@ -8,19 +8,33 @@ export type Device = "webgpu" | "wasm";
 
 export const MODELS: Record<
   ModelKey,
-  { id: string; label: string; hint: string; size: Record<Device, string>; needsWebGPU?: boolean }
+  {
+    id: string;
+    label: string;
+    hint: string;
+    size: Record<Device, string>;
+    needsWebGPU?: boolean;
+    /**
+     * Whether the end of the previous text is given as a hint for the next window. It helps the
+     * smaller models keep whole sentences; in tests it made the largest one slightly less faithful
+     * to spontaneous speech, so that one hears each window on its own.
+     */
+    previousText: boolean;
+  }
 > = {
   base: {
     id: "onnx-community/whisper-base",
     label: "Rápida",
     hint: "mais leve; boa para áudios limpos",
     size: { webgpu: "≈ 210 MB", wasm: "≈ 80 MB" },
+    previousText: true,
   },
   small: {
     id: "onnx-community/whisper-small",
     label: "Equilibrada",
     hint: "recomendada para português",
     size: { webgpu: "≈ 410 MB", wasm: "≈ 250 MB" },
+    previousText: true,
   },
   turbo: {
     id: "onnx-community/whisper-large-v3-turbo",
@@ -28,6 +42,7 @@ export const MODELS: Record<
     hint: "melhor precisão; exige placa de vídeo (WebGPU)",
     size: { webgpu: "≈ 1,6 GB", wasm: "—" },
     needsWebGPU: true,
+    previousText: false,
   },
 };
 

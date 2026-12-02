@@ -856,7 +856,8 @@ async function transcribe(id: number, audio: Float32Array, options: TranscribeOp
   post({ type: "stage", id, stage: "transcribing" });
   const vocabulary = (options.vocabulary ?? "").trim();
   const turns = options.turns;
-  let context = options.context ?? "";
+  const previousText = MODELS[options.model].previousText;
+  let context = previousText ? (options.context ?? "") : "";
   let lastText = "";
   let lastSpeaker: number | undefined;
   const onPartial = (start: number, text: string) => post({ type: "partial", id, start, text });
@@ -889,7 +890,7 @@ async function transcribe(id: number, audio: Float32Array, options: TranscribeOp
         }
       }
       // The end of what was just said becomes the hint for the next window (only if it looked right).
-      context = good ? `${context} ${kept.join(" ")}`.trim().slice(-500) : "";
+      context = previousText && good ? `${context} ${kept.join(" ")}`.trim().slice(-500) : "";
     }
 
     post({ type: "segments", id, segments, done: i + 1, total: windows.length });
