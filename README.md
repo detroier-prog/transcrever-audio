@@ -1,0 +1,141 @@
+# Transcrever Áudio
+
+Extrai o áudio de vídeos, divide em partes e transcreve em texto, com horários clicáveis e
+identificação de falantes. **A inteligência artificial roda no próprio navegador**, então:
+
+- não há créditos, assinatura nem limite de uso;
+- nenhum arquivo é enviado para servidor (o áudio não sai do computador);
+- não depende de nenhuma plataforma: é um site estático que pode ser hospedado de graça.
+
+O modelo de transcrição (Whisper, da OpenAI, em versão aberta) é baixado na primeira vez que você
+transcreve e fica salvo no navegador. As próximas transcrições começam na hora.
+
+| Qualidade   | Modelo                 | Download na 1ª vez | Observação                              |
+| ----------- | ---------------------- | ------------------ | --------------------------------------- |
+| Rápida      | whisper-base           | ≈ 80–150 MB        | áudios limpos                           |
+| Equilibrada | whisper-small          | ≈ 250–300 MB       | recomendada para português              |
+| Máxima      | whisper-large-v3-turbo | ≈ 1,4 GB           | exige placa de vídeo compatível (WebGPU) |
+
+A opção **Identificar falantes** baixa mais dois modelos pequenos (≈ 35 MB no total): um detector de
+vozes (pyannote) e um gerador de "impressão de voz" (WeSpeaker).
+
+## Identificação de falantes
+
+1. O app escuta todas as partes, em janelas de 10 segundos, e tira uma "impressão de voz" de cada
+   pessoa que fala em cada janela.
+2. Junta as impressões de voz de **todas as partes** e agrupa as que são da mesma pessoa.
+3. Só então transcreve. Assim, o "Falante 1" é a mesma pessoa do começo ao fim do vídeo, e quem
+   fala primeiro é sempre o Falante 1.
+
+Se você souber quantas pessoas falam, escolha o número em **Quantas pessoas falam?**: a separação
+fica mais precisa, principalmente com vozes parecidas. Transcrever depois uma parte sozinha mantém os
+números já usados no mesmo vídeo.
+
+Quando duas pessoas falam dentro da mesma frase reconhecida ("Tudo bem? — Tudo ótimo."), o texto é
+dividido na pontuação mais próxima do momento em que a voz muda.
+
+### Nomes e correções
+
+- **Nomes dos falantes:** depois da transcrição, aparece um quadro com cada falante. Toque em ▶ para
+  ouvir a primeira fala daquela voz e escreva o nome (ex.: "Ana"). O nome vale no texto, no "Copiar",
+  no .txt e na transcrição interativa. Dar o mesmo nome a dois falantes junta os dois.
+- **Corrigir quem disse:** clique no nome do falante em qualquer parágrafo e escolha outra pessoa
+  (ou "Novo falante").
+- **Corrigir o texto:** o botão "Corrigir texto" abre o texto para edição.
+
+## Ata de audiência
+
+Ao final da transcrição, o botão **"Transformar em ata de audiência"** abre um formulário:
+
+- **Cabeçalho:** órgão/entidade, título, processo e finalidade da audiência.
+- **Data, horário e local:** o encerramento é calculado sozinho (início + duração da gravação), mas pode ser ajustado.
+- **Membros da comissão e presentes**, com função/qualidade (Presidente, Secretário(a), Testemunha,
+  Advogado(a)…). Esses dados ficam salvos no navegador para a próxima audiência.
+- **Quem é cada falante:** ligue "Falante 1, 2…" às pessoas listadas; a ata mostra "Nome (Função):".
+- **Encerramento:** se a ata foi lida em voz alta, se todos concordaram com a transcrição ou se houve
+  ressalvas, quem lavrou a ata e observações. Assinaturas de todos ao final.
+- Os textos de abertura e de encerramento são gerados automaticamente (com a data por extenso) e
+  podem ser editados livremente.
+
+**Cada frase continua ligada ao segundo exato da gravação.** Na ata, os horários são os da gravação
+completa (ex.: `[01:12:03]`), não os de cada parte — assim batem com o arquivo original do vídeo.
+
+Formatos:
+
+- **Ata interativa (.html):** um único arquivo com a gravação dentro (compactada, ~3 MB a cada 10 min).
+  Abre em qualquer navegador, sem internet; clicar em um horário toca aquele trecho; tem botão
+  "Imprimir / PDF". Um link como `ata.html#t=754` abre direto no segundo 754.
+- **Word (.docx):** A4, margens 3/2 cm. Cada horário é um link para aquele segundo da ata interativa.
+  Deixe os dois arquivos na mesma pasta ou — melhor — publique a ata interativa (intranet, site ou
+  nuvem com link) e informe o endereço no campo próprio: assim o link abre no trecho certo em
+  qualquer computador.
+- **Imprimir / PDF:** versão para papel; os horários indicam o momento de cada fala na gravação.
+
+## Como a precisão foi melhorada
+
+- **Nomes e termos do áudio:** o campo opcional (ex.: "Ana Souza, licitação, CNPJ") é passado à IA
+  como dica, para ela escrever corretamente nomes próprios, siglas e termos técnicos.
+- **Continuidade:** o fim do trecho anterior (e da parte anterior) é passado como contexto para o
+  próximo trecho — melhora pontuação, nomes e concordância entre os cortes.
+- **Detector de voz:** trechos sem fala (música, silêncio, ruído) são pulados ou silenciados; é aí que
+  a IA costuma "inventar" frases. Os cortes de 30 s são feitos em pausas da fala.
+- **Nova tentativa automática:** se um trecho sai repetido em loop, denso demais (texto inventado) ou
+  vazio apesar de haver fala, ele é refeito sem o contexto e com outras configurações, e o melhor
+  resultado é usado.
+- **Limpeza:** remove frases típicas de "alucinação" (créditos de legenda), repetições em loop e
+  ecos da dica.
+
+Se a sua versão do modelo não aceitar dicas, o app usa automaticamente o reconhecimento padrão.
+
+## Publicar na internet (grátis)
+
+Você só precisa da pasta `dist` (já vem pronta no arquivo `transcrever-audio-site.zip`).
+
+**Netlify Drop (mais fácil):**
+1. Descompacte `transcrever-audio-site.zip`.
+2. Acesse https://app.netlify.com/drop e arraste a pasta descompactada para a página.
+3. Pronto: o Netlify gera um endereço `https://….netlify.app`. Crie uma conta grátis para manter o site no ar.
+
+**Vercel:** importe o projeto (código-fonte) a partir do GitHub; o `vercel.json` já está configurado.
+
+**GitHub Pages:** também funciona, mas o GitHub Pages não permite os cabeçalhos de isolamento
+(`_headers`), então, sem placa de vídeo compatível, a transcrição usa só 1 núcleo do processador e fica mais lenta.
+
+## Rodar no seu computador
+
+Requer [Node.js](https://nodejs.org) 20 ou mais recente.
+
+```bash
+npm install
+npm run dev        # abre em http://localhost:5173
+npm run build      # gera a pasta dist/ para publicar
+npm run preview    # testa a pasta dist/ em http://localhost:4173
+```
+
+## Navegador recomendado
+
+Google Chrome ou Microsoft Edge no computador. Com placa de vídeo compatível (WebGPU), a transcrição é
+bem mais rápida que o tempo do áudio. Sem ela, o app usa o processador — funciona, mas pode levar
+mais ou menos o tempo do próprio áudio na qualidade Equilibrada. No celular funciona, porém mais devagar.
+
+## Como funciona
+
+- `src/lib/extract-audio.ts` — lê o áudio de qualquer vídeo/áudio. Usa o decodificador do navegador
+  para arquivos comuns e o FFmpeg (WebAssembly) para arquivos grandes ou formatos como AVI, WMV e MKV.
+  Divide o áudio em partes cortando nas pausas da fala.
+- `src/lib/transcriber.worker.ts` — roda o Whisper (via Transformers.js) em segundo plano, em
+  trechos de até 30 s cortados nas pausas, ignora silêncio, detecta o idioma e reconhece as vozes.
+- `src/lib/speakers.ts` — agrupa as impressões de voz de todas as partes em falantes.
+- `src/lib/segment-tools.ts` — lê a saída da IA, limpa erros comuns e divide frases entre falantes.
+- `src/lib/transcript-format.ts` — organiza o texto em parágrafos com `[mm:ss]` e `Falante N:`.
+- `src/lib/export-transcript.ts` — gera a transcrição interativa (um único arquivo HTML com o áudio dentro).
+- `src/lib/ata.ts`, `src/lib/ata-docx.ts`, `src/components/AtaPanel.tsx` — a ata de audiência (texto, HTML e Word).
+- `src/lib/audio-compress.ts` — compacta o áudio (Opus) para caber nos arquivos interativos.
+- `src/App.tsx` — a interface.
+
+## Limitações
+
+- A identificação de falantes funciona bem em conversas com vozes distintas, mas pode errar com vozes
+  muito parecidas, falas muito curtas (“sim”, “aham”) ou pessoas falando ao mesmo tempo.
+- O primeiro uso precisa de internet para baixar o modelo (de huggingface.co).
+- Arquivos muito longos usam bastante memória; se o navegador travar, use partes menores ou a qualidade Rápida.

@@ -1,0 +1,119 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-serif: "Instrument Serif", ui-serif, Georgia, "Times New Roman", serif;
+
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-border: var(--border);
+  --color-input: var(--border);
+  --color-ring: var(--primary);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: #ffffff;
+  --color-accent: var(--muted);
+  --color-accent-foreground: var(--foreground);
+}
+
+:root {
+  color-scheme: light;
+  --background: #f6f1e9;
+  --foreground: #241d17;
+  --card: #fffcf7;
+  --muted: #efe7db;
+  --muted-foreground: #6f6458;
+  --border: #e0d5c6;
+  --primary: #b4532a;
+  --primary-foreground: #fffaf4;
+  --destructive: #c0352b;
+  /* One color per speaker */
+  --sp1: #b4532a;
+  --sp2: #2f6a8f;
+  --sp3: #4f7a26;
+  --sp4: #8b4a9c;
+  --sp5: #9a6a12;
+  --sp6: #2f7a6a;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --background: #191512;
+    --foreground: #f2ebe2;
+    --card: #221d19;
+    --muted: #2c2621;
+    --muted-foreground: #b3a797;
+    --border: #3a322b;
+    --primary: #e0794a;
+    --primary-foreground: #1b1410;
+    --destructive: #ef6b5f;
+    --sp1: #ec8a5c;
+    --sp2: #7db6dc;
+    --sp3: #9fcb6d;
+    --sp4: #c99ae0;
+    --sp5: #e2b15a;
+    --sp6: #6fc6b2;
+  }
+}
+
+html,
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+h1 {
+  font-family: var(--font-serif);
+  font-weight: 400;
+  letter-spacing: -0.01em;
+}
+
+button:not(:disabled),
+[role="button"] {
+  cursor: pointer;
+}
+
+.paper-grain {
+  background-color: var(--background);
+  background-image:
+    radial-gradient(circle at 15% 10%, color-mix(in oklab, var(--primary) 9%, transparent), transparent 45%),
+    radial-gradient(circle at 85% 0%, color-mix(in oklab, var(--primary) 6%, transparent), transparent 40%);
+}
+
+.caret-blink {
+  animation: caret-blink 1s steps(2, start) infinite;
+}
+@keyframes caret-blink {
+  to {
+    visibility: hidden;
+  }
+}
+
+.recorder-pulse {
+  animation: recorder-pulse 1.6s ease-out infinite;
+}
+@keyframes recorder-pulse {
+  0% {
+    transform: scale(0.85);
+    opacity: 0.9;
+  }
+  100% {
+    transform: scale(1.35);
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .recorder-pulse,
+  .caret-blink {
+    animation: none;
+  }
+}
