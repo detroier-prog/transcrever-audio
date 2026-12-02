@@ -44,6 +44,33 @@ export function parseTimestampedTokens(
   return segments.map((s) => ({ ...s, text: s.text.trim() })).filter((s) => s.text.length > 0);
 }
 
+/**
+ * Decides how much of a 30-second chunk Whisper really finished (same rule as OpenAI's Whisper).
+ *
+ * - If the text ends with a closed sentence (`… texto<|9.00|>`), the whole chunk is done.
+ * - If the last sentence was cut off (`<|5.00|><|5.00|> B C D` with no closing time), only the
+ *   audio up to the last complete sentence (5.00 s) is done: the rest must be heard again, from
+ *   that point, so the cut-off sentence is recognized with all of its audio.
+ *
+ * Returns the tokens to keep and where the finished part ends (null = the whole chunk).
+ */
+export function finishedPart(
+  tokens: number[],
+  timestampBegin: number,
+  timePrecision = 0.02,
+): { keep: number[]; seconds: number | null } {
+  const n = tokens.length;
+  const isTime = tokens.map((t) => t >= timestampBegin);
+  const closedEnding = n >= 2 && isTime[n - 1]! && !isTime[n - 2]!;
+  let lastBoundary = -1;
+  for (let i = 1; i < n; i++) if (isTime[i - 1] && isTime[i]) lastBoundary = i;
+  if (lastBoundary < 0 || closedEnding) return { keep: tokens, seconds: null };
+  return {
+    keep: tokens.slice(0, lastBoundary),
+    seconds: (tokens[lastBoundary - 1]! - timestampBegin) * timePrecision,
+  };
+}
+
 /* ------------------------------------------------------------------ */
 /* Clean-up of common recognition glitches                             */
 /* ------------------------------------------------------------------ */
@@ -67,6 +94,13 @@ const normalizeWords = (s: string) =>
     .replace(/[^\p{L}\p{N}]+/gu, " ")
     .trim();
 
+/**
+ * How many times in a row a group of `n` words must repeat to be treated as a loop of the AI.
+ * People do repeat themselves ("não, não, não"), so short groups need many repetitions;
+ * a whole phrase said three times in a row is almost always the AI stuck in a loop.
+ */
+const LOOP_REPEATS = (n: number) => (n === 1 ? 6 : n === 2 ? 4 : 3);
+
 /** Collapses runaway loops like "e aí e aí e aí e aí e aí". */
 export function collapseRepeats(text: string): string {
   let words = text.split(/\s+/).filter(Boolean);
@@ -88,7 +122,7 @@ export function collapseRepeats(text: string): string {
         if (!same) break;
         reps++;
       }
-      if (reps >= 4) {
+      if (reps >= LOOP_REPEATS(n)) {
         out.push(...words.slice(i, i + n));
         i += reps * n;
       } else {
@@ -101,11 +135,27 @@ export function collapseRepeats(text: string): string {
   return words.join(" ");
 }
 
-/** True when the AI just repeated the hint it was given instead of listening. */
-export function isPromptEcho(text: string, prompt: string): boolean {
+/**
+ * True when the AI just repeated the hint it was given instead of listening. People DO repeat
+ * what was just said ("O Onze que ia sair para a faculdade?" — "O Onze que ia sair para a
+ * faculdade."), so only a copy of the list of names/terms typed by the user, or a long copy
+ * (12+ words) of the previous text, is treated as an echo.
+ */
+export function isHintEcho(text: string, vocabulary: string, context: string): boolean {
   const t = normalizeWords(text);
-  if (t.length < 12 || !prompt) return false;
-  return normalizeWords(prompt).includes(t);
+  if (t.length < 12) return false;
+  if (vocabulary && normalizeWords(vocabulary).includes(t)) return true;
+  return t.split(" ").length >= 12 && !!context && normalizeWords(context).includes(t);
+}
+
+/** Same sentence, ignoring case, accents and punctuation. */
+export function sameSentence(a: string, b: string): boolean {
+  return normalizeWords(a) === normalizeWords(b);
+}
+
+/** Number of letters/digits (used to tell a real repeated sentence from a short "Sim."). */
+export function sentenceLength(text: string): number {
+  return normalizeWords(text).replace(/ /g, "").length;
 }
 
 /** Share of the text that is repeated (similar to Whisper's "compression ratio" check). */

@@ -14,19 +14,19 @@ export const MODELS: Record<
     id: "onnx-community/whisper-base",
     label: "Rápida",
     hint: "mais leve; boa para áudios limpos",
-    size: { webgpu: "≈ 150 MB", wasm: "≈ 80 MB" },
+    size: { webgpu: "≈ 190 MB", wasm: "≈ 80 MB" },
   },
   small: {
     id: "onnx-community/whisper-small",
     label: "Equilibrada",
     hint: "recomendada para português",
-    size: { webgpu: "≈ 300 MB", wasm: "≈ 250 MB" },
+    size: { webgpu: "≈ 490 MB", wasm: "≈ 250 MB" },
   },
   turbo: {
     id: "onnx-community/whisper-large-v3-turbo",
     label: "Máxima",
     hint: "melhor precisão; exige placa de vídeo (WebGPU)",
-    size: { webgpu: "≈ 1,4 GB", wasm: "—" },
+    size: { webgpu: "≈ 1,6 GB", wasm: "—" },
     needsWebGPU: true,
   },
 };

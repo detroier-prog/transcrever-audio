@@ -7,6 +7,8 @@ import {
   AutoModel,
   AutoModelForAudioFrameClassification,
   AutoProcessor,
+  LogitsProcessor,
+  LogitsProcessorList,
   WhisperTextStreamer,
   env,
   pipeline,
@@ -19,9 +21,12 @@ import {
   HALLUCINATIONS,
   attributeSpeakers,
   collapseRepeats,
-  isPromptEcho,
+  finishedPart,
+  isHintEcho,
   parseTimestampedTokens,
   repetitionScore,
+  sameSentence,
+  sentenceLength,
   type RawSegment,
 } from "./segment-tools";
 import { clusterSpeakers } from "./speakers";
@@ -46,7 +51,7 @@ const post = (event: WorkerEvent) => self.postMessage(event);
 
 env.allowLocalModels = false;
 env.useBrowserCache = true;
-if (env.backends.onnx.wasm) {
+if (env.backends.onnx.wasm && ortMjsUrl && ortWasmUrl) {
   env.backends.onnx.wasm.wasmPaths = {
     mjs: new URL(ortMjsUrl, self.location.href).href,
     wasm: new URL(ortWasmUrl, self.location.href).href,
@@ -75,9 +80,11 @@ function progressFor(id: number) {
 
 function dtypeFor(options: TranscribeOptions, device: Device) {
   if (device === "wasm") return { encoder_model: "q8", decoder_model_merged: "q8" };
-  // On the GPU the decoder runs well in 4 bits; the encoder needs more precision.
   const encoder = options.fp16 && options.model !== "base" ? "fp16" : "fp32";
-  return { encoder_model: encoder, decoder_model_merged: "q4" };
+  // The part that writes the text is kept in 16 bits when the card supports it: 4 bits saves
+  // little space for these models and loses precision in the words chosen.
+  const decoder = options.fp16 ? "fp16" : "q4";
+  return { encoder_model: encoder, decoder_model_merged: decoder };
 }
 
 async function loadAsr(id: number, options: TranscribeOptions): Promise<AsrPipeline> {
@@ -85,7 +92,7 @@ async function loadAsr(id: number, options: TranscribeOptions): Promise<AsrPipel
   if (MODELS[options.model].needsWebGPU && (device !== "webgpu" || !options.fp16)) {
     throw new Error("A qualidade Máxima precisa de uma placa de vídeo compatível (WebGPU). Escolha Equilibrada.");
   }
-  const key = `${options.model}|${device}|${options.fp16}`;
+  const key = `${options.model}|${device}|${options.fp16}|${JSON.stringify(dtypeFor(options, device))}`;
   if (asr && asrKey === key) return asr;
   if (asr) {
     await asr.dispose?.().catch?.(() => undefined);
@@ -108,7 +115,7 @@ async function loadAsr(id: number, options: TranscribeOptions): Promise<AsrPipel
     post({ type: "device", id, device });
     asr = await create(device);
   }
-  asrKey = `${options.model}|${device}|${options.fp16}`;
+  asrKey = `${options.model}|${device}|${options.fp16}|${JSON.stringify(dtypeFor(options, device))}`;
   return asr;
 }
 
@@ -303,12 +310,14 @@ async function speechFrames(id: number, audio: Float32Array, energies: Float32Ar
   const frames = energies.length;
   const mask = new Uint8Array(frames);
   const win = WINDOW_S * SAMPLE_RATE;
-  for (let s = 0; s < audio.length; s += win) {
+  // Blocks overlap by half, so a word on the border of one block is in the middle of another.
+  const step = STEP_S * SAMPLE_RATE;
+  for (let s = 0; s < audio.length; s += step) {
     const sub = audio.subarray(s, Math.min(audio.length, s + win));
     if (sub.length < SAMPLE_RATE) {
       // Too short to judge: keep it.
       mask.fill(1, Math.floor(s / FRAME));
-      continue;
+      break;
     }
     for (const seg of await detectVoices(sub)) {
       if (seg.voices.length === 0) continue;
@@ -316,6 +325,7 @@ async function speechFrames(id: number, audio: Float32Array, energies: Float32Ar
       const b = Math.ceil((s + seg.end * SAMPLE_RATE) / FRAME);
       mask.fill(1, Math.max(0, a), Math.min(frames, b));
     }
+    if (s + win >= audio.length) break;
   }
   // Be generous at the edges of speech (0.3 s), so no syllable is lost.
   const pad = Math.round(0.3 * (SAMPLE_RATE / FRAME));
@@ -331,6 +341,36 @@ async function speechFrames(id: number, audio: Float32Array, energies: Float32Ar
   for (let f = 0; f < frames; f++) if (energies[f]! > loudThreshold) loud++;
   if (speech < frames * 0.02 && loud > frames * 0.2) return null;
   return padded;
+}
+
+/**
+ * The voice detector can miss quiet voices (someone far from the microphone). Stretches that
+ * are clearly louder than the background noise are also treated as possible speech, so they
+ * are never silenced or skipped — Whisper decides what is said there.
+ */
+function withClearSound(speech: Uint8Array, energies: Float32Array): Uint8Array {
+  const frames = energies.length;
+  const fps = SAMPLE_RATE / FRAME;
+  // Smooth over 0.2 s so single clicks don't count.
+  const half = Math.round(0.1 * fps);
+  const prefix = new Float64Array(frames + 1);
+  for (let f = 0; f < frames; f++) prefix[f + 1] = prefix[f]! + energies[f]!;
+  const smooth = new Float32Array(frames);
+  for (let f = 0; f < frames; f++) {
+    const a = Math.max(0, f - half);
+    const b = Math.min(frames, f + half + 1);
+    smooth[f] = (prefix[b]! - prefix[a]!) / (b - a);
+  }
+  const floor = percentile(smooth, 0.1);
+  const voiced: number[] = [];
+  for (let f = 0; f < frames; f++) if (speech[f]) voiced.push(smooth[f]!);
+  if (voiced.length < fps) return speech;
+  voiced.sort((x, y) => x - y);
+  const voiceLevel = voiced[Math.floor(voiced.length / 2)]!;
+  const limit = floor + 0.35 * Math.max(0, voiceLevel - floor);
+  const out = speech.slice();
+  for (let f = 0; f < frames; f++) if (smooth[f]! > limit) out[f] = 1;
+  return out;
 }
 
 type Window = { start: number; end: number; active: boolean; energy: number; speechSeconds: number };
@@ -363,12 +403,12 @@ function planWindows(audio: Float32Array, energies: Float32Array, speech: Uint8A
   return windows;
 }
 
-/** Silences long stretches without speech (music, noise) inside a window, keeping margins. */
-function muteNonSpeech(window: Float32Array, speech: Uint8Array | null, startSample: number): Float32Array {
-  if (!speech) return window;
-  const out = window.slice();
+/** Long stretches without speech (music, noise) inside a window, keeping margins (in samples). */
+function nonSpeechRanges(length: number, speech: Uint8Array | null, startSample: number): [number, number][] {
+  if (!speech) return [];
+  const ranges: [number, number][] = [];
   const first = Math.floor(startSample / FRAME);
-  const frames = Math.ceil(window.length / FRAME);
+  const frames = Math.ceil(length / FRAME);
   const fps = SAMPLE_RATE / FRAME;
   const minRun = Math.round(4 * fps);
   const margin = Math.round(0.75 * fps);
@@ -379,13 +419,13 @@ function muteNonSpeech(window: Float32Array, speech: Uint8Array | null, startSam
     if (isSpeech && run >= 0) {
       if (f - run >= minRun) {
         const a = (run + margin) * FRAME;
-        const b = Math.min(out.length, (f - margin) * FRAME);
-        if (b > a) out.fill(0, a, b);
+        const b = Math.min(length, (f - margin) * FRAME);
+        if (b > a) ranges.push([a, b]);
       }
       run = -1;
     }
   }
-  return out;
+  return ranges;
 }
 
 /** Asks Whisper which language is being spoken in the loudest windows (majority vote). */
@@ -428,90 +468,172 @@ async function detectLanguage(model: AsrPipeline, audio: Float32Array, windows: 
 /* ------------------------------------------------------------------ */
 
 const MAX_VOCABULARY_TOKENS = 60;
-const MAX_CONTEXT_TOKENS = 100;
-/** Set when this browser's model can't take a hint; plain recognition is used from then on. */
-let hintsUnsupported = false;
+const MAX_CONTEXT_TOKENS = 120;
+/** Whisper hears 30 seconds at a time and writes at most 224 pieces of text for them. */
+const CHUNK_SECONDS = 30;
+const MAX_NEW_TOKENS = 224;
+const MAX_DECODER_POSITIONS = 448;
+const TIME_PRECISION = 0.02;
+/** The first sentence of a chunk must start in its first second (OpenAI's rule): nothing is skipped. */
+const MAX_INITIAL_TIMESTAMP = 1.0;
+/** "Hear again" settings, from strict to freer, used when a result looks broken. */
+const TEMPERATURES = [0, 0.2, 0.4, 0.6];
+/** Below this average certainty, the text is probably wrong (OpenAI's threshold). */
+const LOGPROB_THRESHOLD = -1.0;
 
 /**
- * Runs Whisper on one window (≤ 30 s). A "hint" — names/terms typed by the user plus the end of
- * the previous sentence — is given before the audio, which helps with spelling, names and
- * continuity. Returns sentences with times relative to the window.
+ * Whisper's timestamp rules, exactly as in OpenAI's reference implementation (the library's
+ * version lacks two of them: times can't go backwards, and the first sentence must start in
+ * the first second). It also measures how sure the AI was of each piece of text it chose.
  */
-async function recognize(
-  model: AsrPipeline,
-  audio: Float32Array,
-  language: string,
-  hint: { vocabulary: string; context: string },
-  generation: Record<string, unknown>,
-  streamer: unknown,
-): Promise<RawSegment[]> {
-  const tokenizer = model.tokenizer;
-  const config = model.model.generation_config ?? {};
-  const length = audio.length / SAMPLE_RATE;
-  const clamp = (segments: RawSegment[]) =>
-    segments.map((s) => {
-      const start = Math.min(length, Math.max(0, s.start));
-      const end = Number.isFinite(s.end) ? Math.min(length, Math.max(start, s.end)) : length;
-      return { start, end, text: s.text };
-    });
+class TimestampRules extends LogitsProcessor {
+  sumLogprob = 0;
+  count = 0;
+  private pending: { data: Float32Array; scale: number } | null = null;
 
-  if (!hintsUnsupported) {
-    try {
-      const sot = config.decoder_start_token_id;
-      const langId = config.lang_to_id?.[`<|${language}|>`];
-      const taskId = config.task_to_id?.transcribe;
-      if (sot == null || langId == null || taskId == null) throw new Error("no prompt tokens");
-      let prefix: number[] = [sot, langId, taskId];
+  constructor(
+    private readonly timestampBegin: number,
+    private readonly eos: number,
+    private readonly noTimestamps: number,
+    private readonly beginIndex: number,
+    private readonly temperature: number,
+  ) {
+    super();
+  }
 
-      const prev = config.prev_sot_token_id ?? tokenizer.convert_tokens_to_ids("<|startofprev|>");
-      const encode = (text: string, max: number) =>
-        text.trim() ? (tokenizer.encode(` ${text.trim()}`, { add_special_tokens: false }) as number[]).slice(-max) : [];
-      const hintIds = [
-        ...encode(hint.vocabulary, MAX_VOCABULARY_TOKENS),
-        ...encode(hint.context, MAX_CONTEXT_TOKENS),
-      ].filter((t) => t < tokenizer.timestamp_begin);
-      if (prev != null && hintIds.length > 0) prefix = [prev, ...hintIds, ...prefix];
-
-      const { input_features } = await model.processor(audio);
-      const frames = Math.min(input_features.dims[2], Math.ceil(audio.length / 160));
-      const features = frames < input_features.dims[2] ? input_features.slice(null, null, [0, frames]) : input_features;
-      const output = await model.model.generate({
-        inputs: features,
-        decoder_input_ids: prefix,
-        return_timestamps: true,
-        streamer,
-        ...generation,
-      });
-      const sequence: (number | bigint)[] = (output.sequences ?? output).tolist()[0];
-      const generated = sequence.map(Number).slice(prefix.length);
-      const eos = Array.isArray(config.eos_token_id) ? config.eos_token_id[0] : config.eos_token_id;
-      const segments = parseTimestampedTokens(generated, tokenizer.timestamp_begin, eos, (ids) =>
-        tokenizer.decode(ids, { skip_special_tokens: true }),
-      );
-      const textTokens = generated.filter((t) => t < tokenizer.timestamp_begin && t !== eos).length;
-      if (segments.length === 0 && textTokens > 3) throw new Error("could not read the output");
-      return clamp(segments);
-    } catch {
-      // Fall back to the library's standard recognition (no hint) for the rest of the job.
-      hintsUnsupported = true;
+  /** Adds the certainty of the token chosen at the previous step (its scores are final by now). */
+  settle(token: number | undefined) {
+    const pending = this.pending;
+    this.pending = null;
+    if (!pending || token === undefined) return;
+    const { data, scale } = pending;
+    let max = -Infinity;
+    for (let i = 0; i < data.length; i++) if (data[i]! > max) max = data[i]!;
+    if (!Number.isFinite(max)) return;
+    let sum = 0;
+    for (let i = 0; i < data.length; i++) sum += Math.exp((data[i]! - max) * scale);
+    const logprob = (data[token]! - max) * scale - Math.log(sum);
+    if (Number.isFinite(logprob)) {
+      this.sumLogprob += logprob;
+      this.count++;
     }
   }
 
-  const result = await model(audio, {
-    language,
-    task: "transcribe",
-    return_timestamps: true,
-    streamer,
-    ...generation,
-  });
-  const chunks: { text: string; timestamp: [number | null, number | null] }[] = result?.chunks ?? [];
-  return clamp(
-    chunks.map((c) => ({
-      start: c.timestamp?.[0] ?? 0,
-      end: c.timestamp?.[1] ?? Number.NaN,
-      text: String(c.text ?? "").trim(),
-    })),
+  get avgLogprob() {
+    return this.count > 0 ? this.sumLogprob / this.count : 0;
+  }
+
+  _call(inputIds: bigint[][], logits: any) {
+    const ids = inputIds[0]!;
+    if (ids.length > this.beginIndex) this.settle(Number(ids[ids.length - 1]));
+    const data: Float32Array = logits[0].data;
+    const tb = this.timestampBegin;
+    data[this.noTimestamps] = -Infinity;
+
+    const seq = ids.slice(this.beginIndex).map(Number);
+    if (seq.length === 0) {
+      // Start with a time, and not later than the first second.
+      data.fill(-Infinity, 0, tb);
+      data.fill(-Infinity, tb + Math.round(MAX_INITIAL_TIMESTAMP / TIME_PRECISION) + 1);
+    } else {
+      const lastWasTime = seq[seq.length - 1]! >= tb;
+      const penultimateWasTime = seq.length < 2 || seq[seq.length - 2]! >= tb;
+      if (lastWasTime) {
+        if (penultimateWasTime) data.fill(-Infinity, tb);
+        else data.fill(-Infinity, 0, this.eos);
+      }
+      // Times can't go backwards, and every sentence has a length.
+      for (let k = seq.length - 1; k >= 0; k--) {
+        if (seq[k]! >= tb) {
+          data.fill(-Infinity, tb, lastWasTime && !penultimateWasTime ? seq[k]! : seq[k]! + 1);
+          break;
+        }
+      }
+    }
+
+    // If a time is more likely than any word, write the time.
+    let maxText = -Infinity;
+    for (let i = 0; i < tb; i++) if (data[i]! > maxText) maxText = data[i]!;
+    let maxTime = -Infinity;
+    for (let i = tb; i < data.length; i++) if (data[i]! > maxTime) maxTime = data[i]!;
+    if (Number.isFinite(maxTime)) {
+      let sum = 0;
+      for (let i = tb; i < data.length; i++) sum += Math.exp(data[i]! - maxTime);
+      if (maxTime + Math.log(sum) > maxText) data.fill(-Infinity, 0, tb);
+    }
+
+    this.pending = { data, scale: this.temperature > 0 ? this.temperature : 1 };
+    return logits;
+  }
+}
+
+/** Builds the hint given before the audio: names/terms typed by the user + the previous text. */
+function promptTokens(model: AsrPipeline, language: string, vocabulary: string, context: string): number[] {
+  const tokenizer = model.tokenizer;
+  const config = model.model.generation_config ?? {};
+  const sot = config.decoder_start_token_id;
+  const langId = config.lang_to_id?.[`<|${language}|>`];
+  const taskId = config.task_to_id?.transcribe;
+  if (sot == null || langId == null || taskId == null) throw new Error("O modelo não informou os códigos de idioma.");
+  const prefix = [sot, langId, taskId];
+  const prev = config.prev_sot_token_id ?? tokenizer.convert_tokens_to_ids("<|startofprev|>");
+  const encode = (text: string, max: number) =>
+    text.trim() ? (tokenizer.encode(` ${text.trim()}`, { add_special_tokens: false }) as number[]).slice(-max) : [];
+  const hint = [...encode(vocabulary, MAX_VOCABULARY_TOKENS), ...encode(context, MAX_CONTEXT_TOKENS)].filter(
+    (t) => t < tokenizer.timestamp_begin,
   );
+  return prev != null && hint.length > 0 ? [prev, ...hint, ...prefix] : prefix;
+}
+
+/**
+ * One pass of Whisper over ≤ 30 s of audio. Returns the raw tokens and how sure the AI was.
+ *
+ * What Whisper "hears" after the end of the audio, and in long stretches without speech
+ * (`quiet`, in samples), is a neutral level — the same the library uses for padding — rather
+ * than absolute digital silence: in tests, absolute silence made Whisper stop early and skip
+ * sentences that came later in the chunk.
+ */
+async function decodeChunk(
+  model: AsrPipeline,
+  audio: Float32Array,
+  prefix: number[],
+  temperature: number,
+  streamer: unknown,
+  quiet: [number, number][],
+): Promise<{ tokens: number[]; avgLogprob: number }> {
+  const tokenizer = model.tokenizer;
+  const config = model.model.generation_config ?? {};
+  const eos: number = Array.isArray(config.eos_token_id) ? config.eos_token_id[0] : config.eos_token_id;
+  const noTimestamps: number = config.no_timestamps_token_id ?? tokenizer.timestamp_begin - 1;
+  const { input_features } = await model.processor(audio);
+  const [, mels, total] = input_features.dims as [number, number, number];
+  const data = input_features.data as Float32Array;
+  const neutral = (from: number, to: number) => {
+    for (let m = 0; m < mels; m++) data.fill(0, m * total + from, m * total + to);
+  };
+  // Feature frames are 10 ms (160 samples).
+  neutral(Math.min(total, Math.ceil(audio.length / 160)), total);
+  for (const [a, b] of quiet) neutral(Math.max(0, Math.floor(a / 160)), Math.min(total, Math.ceil(b / 160)));
+
+  const rules = new TimestampRules(tokenizer.timestamp_begin, eos, noTimestamps, prefix.length, temperature);
+  const processors = new LogitsProcessorList();
+  processors.push(rules);
+  // The library adds its own processors to this list; ours must run last to see the final scores.
+  processors.push = (item: any) => void processors.processors.splice(processors.processors.length - 1, 0, item);
+
+  const output = await model.model.generate({
+    inputs: input_features,
+    decoder_input_ids: prefix,
+    return_timestamps: false,
+    max_new_tokens: Math.min(MAX_NEW_TOKENS, MAX_DECODER_POSITIONS - prefix.length - 1),
+    logits_processor: processors,
+    streamer,
+    ...(temperature > 0 ? { do_sample: true, temperature, top_k: 0 } : { do_sample: false }),
+  });
+  const generated: number[] = (output.sequences ?? output).tolist()[0].map(Number).slice(prefix.length);
+  rules.settle(generated.at(-1));
+  while (generated.length > 0 && generated.at(-1) === eos) generated.pop();
+  return { tokens: generated, avgLogprob: rules.avgLogprob };
 }
 
 /** How much text compresses (Whisper's own test for "stuck in a loop"). */
@@ -523,9 +645,17 @@ async function compressionRatio(text: string): Promise<number> {
   return bytes.length / Math.max(1, size);
 }
 
-/** 0 = looks right; higher = more likely wrong (repeated, invented or missing). */
-async function badness(text: string, speechSeconds: number): Promise<number> {
-  if (!text.trim()) return speechSeconds >= 1.5 ? 2 : 0;
+/**
+ * How wrong a result looks: 0 = looks right; higher = more likely wrong.
+ * `broken` = repeated, invented or missing text (worth listening again with freer settings);
+ * otherwise only the AI's own certainty was low.
+ */
+async function assess(
+  text: string,
+  speechSeconds: number,
+  avgLogprob: number,
+): Promise<{ score: number; broken: boolean }> {
+  if (!text.trim()) return speechSeconds >= 1.5 ? { score: 2, broken: true } : { score: 0, broken: false };
   let score = 0;
   const ratio = await compressionRatio(text);
   if (ratio > 2.4) score += ratio - 2.4 + 1;
@@ -534,32 +664,42 @@ async function badness(text: string, speechSeconds: number): Promise<number> {
   // Far more text than anyone can say in that time = invented text.
   const rate = text.length / Math.max(1, speechSeconds);
   if (rate > 32) score += 1;
-  return score;
+  const broken = score > 0;
+  // The AI itself was unsure of what it wrote.
+  if (avgLogprob < LOGPROB_THRESHOLD) score += LOGPROB_THRESHOLD - avgLogprob + 0.5;
+  return { score, broken };
 }
 
+type Heard = { tokens: number[]; good: boolean };
+
 /**
- * Recognizes a window; if the result looks wrong (loops, invented or missing text) it tries
- * again without the previous sentence and with different settings, keeping the best result.
+ * Recognizes ≤ 30 s of audio. If the result looks wrong it listens again and keeps the best
+ * result: first without the previous text (which is often what misled the AI), then — only for
+ * clearly broken text (loops, invented text, nothing written although someone speaks) — with
+ * gradually freer settings, like OpenAI's Whisper does.
  */
-async function recognizeCarefully(
+async function hear(
   model: AsrPipeline,
   audio: Float32Array,
+  quiet: [number, number][],
   language: string,
   vocabulary: string,
   context: string,
   speechSeconds: number,
   onPartial: (text: string) => void,
-): Promise<{ segments: RawSegment[]; good: boolean }> {
-  const attempts: { context: string; generation: Record<string, unknown> }[] = [
-    { context, generation: {} },
-    { context: "", generation: { repetition_penalty: 1.15, no_repeat_ngram_size: 6 } },
-    { context: "", generation: { do_sample: true, temperature: 0.4, top_k: 20 } },
-  ];
-  let best: { segments: RawSegment[]; score: number } | null = null;
-  for (const attempt of attempts) {
+): Promise<Heard> {
+  const tokenizer = model.tokenizer;
+  const decode = (ids: number[]) => tokenizer.decode(ids, { skip_special_tokens: true });
+  const attempts: { context: string; temperature: number }[] = [{ context, temperature: 0 }];
+  if (context) attempts.push({ context: "", temperature: 0 });
+  for (const t of TEMPERATURES.slice(1)) attempts.push({ context: "", temperature: t });
+
+  let best: { tokens: number[]; score: number; logprob: number } | null = null;
+  for (let a = 0; a < attempts.length; a++) {
+    const attempt = attempts[a]!;
     let partial = "";
     let lastPost = 0;
-    const streamer = new WhisperTextStreamer(model.tokenizer, {
+    const streamer = new WhisperTextStreamer(tokenizer, {
       skip_prompt: true,
       callback_function: (text: string) => {
         partial += text;
@@ -570,12 +710,135 @@ async function recognizeCarefully(
         }
       },
     });
-    const segments = await recognize(model, audio, language, { vocabulary, context: attempt.context }, attempt.generation, streamer);
-    const score = await badness(segments.map((s) => s.text).join(" "), speechSeconds);
-    if (!best || score < best.score) best = { segments, score };
+    const prefix = promptTokens(model, language, vocabulary, attempt.context);
+    const { tokens, avgLogprob } = await decodeChunk(model, audio, prefix, attempt.temperature, streamer, quiet);
+    const text = parseTimestampedTokens(tokens, tokenizer.timestamp_begin, -1, decode, TIME_PRECISION)
+      .map((s) => s.text)
+      .join(" ");
+    const { score, broken } = await assess(text, speechSeconds, avgLogprob);
+    if (!best || score < best.score || (score === best.score && avgLogprob > best.logprob)) {
+      best = { tokens, score, logprob: avgLogprob };
+    }
     if (score === 0) break;
+    // Text that is only "unsure" is heard once more without the previous text, not with freer settings.
+    if (!broken && attempts[a + 1]?.temperature !== 0) break;
   }
-  return { segments: best!.segments, good: best!.score === 0 };
+  return { tokens: best!.tokens, good: best!.score === 0 };
+}
+
+/** Seconds of speech between two moments of the audio (by the voice detector; all if unknown). */
+function speechBetween(speech: Uint8Array | null, startSample: number, endSample: number): number {
+  if (!speech) return (endSample - startSample) / SAMPLE_RATE;
+  let frames = 0;
+  const a = Math.max(0, Math.floor(startSample / FRAME));
+  const b = Math.min(speech.length, Math.ceil(endSample / FRAME));
+  for (let f = a; f < b; f++) frames += speech[f]!;
+  return (frames * FRAME) / SAMPLE_RATE;
+}
+
+/** The library's standard recognition (no hint), used only if the detailed one fails. */
+async function plainRecognition(
+  model: AsrPipeline,
+  chunk: Float32Array,
+  quiet: [number, number][],
+  language: string,
+  offset: number,
+): Promise<RawSegment[]> {
+  const input = chunk.slice();
+  for (const [a, b] of quiet) input.fill(0, a, b);
+  const length = chunk.length / SAMPLE_RATE;
+  const result = await model(input, { language, task: "transcribe", return_timestamps: true });
+  const chunks: { text: string; timestamp: [number | null, number | null] }[] = result?.chunks ?? [];
+  return chunks
+    .map((c) => {
+      const start = Math.min(length, Math.max(0, c.timestamp?.[0] ?? 0));
+      const end = Math.min(length, Math.max(start, c.timestamp?.[1] ?? length));
+      return { start: offset + start, end: offset + end, text: String(c.text ?? "").trim() };
+    })
+    .filter((s) => s.text);
+}
+
+/**
+ * Recognizes one window (≤ 30 s, cut at a pause). Whisper is asked again, from the end of the
+ * last complete sentence, whenever it left part of the window unheard:
+ * - it stopped in the middle of a sentence (OpenAI's rule), or
+ * - it said "that's all" although the voice detector still hears someone speaking.
+ * The text recognized so far is the hint for the next pass, so nothing is repeated.
+ */
+async function recognizeWindow(
+  model: AsrPipeline,
+  audio: Float32Array,
+  window: Window,
+  speech: Uint8Array | null,
+  language: string,
+  vocabulary: string,
+  context: string,
+  onPartial: (offset: number, text: string) => void,
+): Promise<{ segments: RawSegment[]; good: boolean }> {
+  const tokenizer = model.tokenizer;
+  const tb: number = tokenizer.timestamp_begin;
+  const decode = (ids: number[]) => tokenizer.decode(ids, { skip_special_tokens: true });
+  const out: RawSegment[] = [];
+  let good = true;
+  let seek = window.start;
+  let hint = context;
+  for (let pass = 0; pass < 6 && window.end - seek >= 0.3 * SAMPLE_RATE; pass++) {
+    const end = Math.min(window.end, seek + CHUNK_SECONDS * SAMPLE_RATE);
+    const speechSeconds = speechBetween(speech, seek, end);
+    if (speech && speechSeconds < 0.3) break;
+    const chunk = audio.subarray(seek, end);
+    const offset = seek / SAMPLE_RATE;
+    const quiet = nonSpeechRanges(chunk.length, speech, seek);
+    let heard: Heard;
+    try {
+      heard = await hear(model, chunk, quiet, language, vocabulary, hint, speechSeconds, (text) =>
+        onPartial(offset, text),
+      );
+    } catch (e) {
+      // Safety net: if this browser can't run the detailed recognition, use the library's standard one.
+      if (!(e instanceof Error) || /memory|OOM|allocation|Aborted/i.test(e.message)) throw e;
+      out.push(...(await plainRecognition(model, chunk, quiet, language, offset)));
+      good = false;
+      seek = end;
+      continue;
+    }
+    good &&= heard.good;
+
+    let tokens = heard.tokens;
+    let advance = end - seek;
+    const finished = finishedPart(tokens, tb, TIME_PRECISION);
+    const last = tokens.at(-1) ?? -1;
+    if (finished.seconds !== null) {
+      // Cut off in the middle of a sentence: hear the rest again only if somebody speaks there.
+      const restStart = seek + Math.round(finished.seconds * SAMPLE_RATE);
+      if (finished.seconds >= 1 && restStart < end && speechBetween(speech, restStart, end) >= 0.5) {
+        tokens = finished.keep;
+        advance = restStart - seek;
+      }
+    } else if (last >= tb) {
+      // Whisper stopped early although people keep talking in the rest of the chunk.
+      const restStart = seek + Math.round((last - tb) * TIME_PRECISION * SAMPLE_RATE);
+      const margin = Math.round(0.3 * SAMPLE_RATE);
+      if (
+        restStart - seek >= 0.5 * SAMPLE_RATE &&
+        end - restStart >= SAMPLE_RATE &&
+        speechBetween(speech, restStart + margin, end) >= 1
+      ) {
+        advance = restStart - seek;
+      }
+    }
+
+    const segments = parseTimestampedTokens(tokens, tb, -1, decode, TIME_PRECISION);
+    const length = advance / SAMPLE_RATE;
+    for (const s of segments) {
+      const start = Math.min(length, Math.max(0, s.start));
+      const stop = Number.isFinite(s.end) ? Math.min(length, Math.max(start, s.end)) : length;
+      out.push({ start: offset + start, end: offset + stop, text: s.text });
+    }
+    hint = `${hint} ${segments.map((s) => s.text).join(" ")}`.trim().slice(-500);
+    seek += advance;
+  }
+  return { segments: out, good };
 }
 
 async function transcribe(id: number, audio: Float32Array, options: TranscribeOptions) {
@@ -583,7 +846,8 @@ async function transcribe(id: number, audio: Float32Array, options: TranscribeOp
   const model = await loadAsr(id, options);
 
   const energies = frameRms(audio);
-  const speech = await speechFrames(id, audio, energies);
+  const detected = await speechFrames(id, audio, energies);
+  const speech = detected ? withClearSound(detected, energies) : null;
   const windows = planWindows(audio, energies, speech);
 
   let language = options.language;
@@ -599,33 +863,25 @@ async function transcribe(id: number, audio: Float32Array, options: TranscribeOp
   let context = options.context ?? "";
   let lastText = "";
   let lastSpeaker: number | undefined;
+  const onPartial = (start: number, text: string) => post({ type: "partial", id, start, text });
 
   for (let i = 0; i < windows.length; i++) {
     const w = windows[i]!;
-    const offset = w.start / SAMPLE_RATE;
     const segments: Segment[] = [];
 
     if (w.active) {
-      const input = muteNonSpeech(audio.subarray(w.start, w.end), speech, w.start);
-      const { segments: raw, good } = await recognizeCarefully(
-        model,
-        input,
-        language,
-        vocabulary,
-        context,
-        w.speechSeconds,
-        (text) => post({ type: "partial", id, start: offset, text }),
-      );
+      const { segments: raw, good } = await recognizeWindow(model, audio, w, speech, language, vocabulary, context, onPartial);
 
       const kept: string[] = [];
       for (const seg of raw) {
         const text = collapseRepeats(seg.text);
         if (!text || HALLUCINATIONS.some((re) => re.test(text))) continue;
-        if (isPromptEcho(text, `${vocabulary} ${context}`)) continue;
-        if (text === lastText) continue; // the same sentence repeated across a cut
+        if (isHintEcho(text, vocabulary, context)) continue;
+        // The same long sentence twice in a row comes from a cut, not from the speaker.
+        if (sameSentence(text, lastText) && sentenceLength(text) >= 20) continue;
         lastText = text;
         kept.push(text);
-        const absolute = { start: offset + seg.start, end: offset + seg.end, text };
+        const absolute = { start: seg.start, end: seg.end, text };
         if (!turns) {
           segments.push(absolute);
           continue;
@@ -637,7 +893,7 @@ async function transcribe(id: number, audio: Float32Array, options: TranscribeOp
         }
       }
       // The end of what was just said becomes the hint for the next window (only if it looked right).
-      context = good ? `${context} ${kept.join(" ")}`.trim().slice(-400) : "";
+      context = good ? `${context} ${kept.join(" ")}`.trim().slice(-500) : "";
     }
 
     post({ type: "segments", id, segments, done: i + 1, total: windows.length });

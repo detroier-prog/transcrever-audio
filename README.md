@@ -14,9 +14,12 @@ transcreve e fica salvo no navegador. As próximas transcrições começam na ho
 
 | Qualidade   | Modelo                 | Download na 1ª vez | Observação                              |
 | ----------- | ---------------------- | ------------------ | --------------------------------------- |
-| Rápida      | whisper-base           | ≈ 80–150 MB        | áudios limpos                           |
-| Equilibrada | whisper-small          | ≈ 250–300 MB       | recomendada para português              |
-| Máxima      | whisper-large-v3-turbo | ≈ 1,4 GB           | exige placa de vídeo compatível (WebGPU) |
+| Rápida      | whisper-base           | ≈ 80–190 MB        | áudios limpos                           |
+| Equilibrada | whisper-small          | ≈ 250–490 MB       | recomendada para português              |
+| Máxima      | whisper-large-v3-turbo | ≈ 1,6 GB           | exige placa de vídeo compatível (WebGPU) |
+
+Na placa de vídeo, a parte do modelo que escreve o texto (o "decodificador") é usada em 16 bits
+quando a placa permite — mais fiel que a versão de 4 bits, com praticamente o mesmo tamanho.
 
 A opção **Identificar falantes** baixa mais dois modelos pequenos (≈ 35 MB no total): um detector de
 vozes (pyannote) e um gerador de "impressão de voz" (WeSpeaker).
@@ -79,15 +82,29 @@ Formatos:
   como dica, para ela escrever corretamente nomes próprios, siglas e termos técnicos.
 - **Continuidade:** o fim do trecho anterior (e da parte anterior) é passado como contexto para o
   próximo trecho — melhora pontuação, nomes e concordância entre os cortes.
-- **Detector de voz:** trechos sem fala (música, silêncio, ruído) são pulados ou silenciados; é aí que
-  a IA costuma "inventar" frases. Os cortes de 30 s são feitos em pausas da fala.
-- **Nova tentativa automática:** se um trecho sai repetido em loop, denso demais (texto inventado) ou
-  vazio apesar de haver fala, ele é refeito sem o contexto e com outras configurações, e o melhor
-  resultado é usado.
-- **Limpeza:** remove frases típicas de "alucinação" (créditos de legenda), repetições em loop e
-  ecos da dica.
+- **Detector de voz:** trechos sem fala (música, silêncio, ruído) são pulados ou neutralizados; é aí
+  que a IA costuma "inventar" frases. O detector analisa blocos de 10 s que se sobrepõem pela
+  metade (uma palavra na borda de um bloco fica no meio de outro), e trechos claramente mais altos
+  que o ruído de fundo nunca são descartados, mesmo que o detector não reconheça a voz (pessoa
+  longe do microfone). Os cortes de 30 s são feitos em pausas da fala.
+- **Nada fica sem ser ouvido:** se a IA para no meio de uma frase, ou dá o trecho por encerrado
+  enquanto o detector ainda ouve alguém falando, o restante é ouvido de novo a partir da última
+  frase completa, com o texto já reconhecido como contexto.
+- **Regras de tempo do Whisper original (OpenAI):** os horários não podem voltar para trás e a
+  primeira frase de cada trecho começa no primeiro segundo — evita pular o início de um trecho.
+- **Nova tentativa automática:** a IA informa o quanto tem certeza de cada palavra. Se um trecho
+  sai repetido em loop, denso demais (texto inventado), vazio apesar de haver fala ou com certeza
+  baixa, ele é refeito sem o contexto e, se ainda parecer errado, com configurações mais livres;
+  o melhor resultado é usado.
+- **Limpeza cuidadosa:** remove frases típicas de "alucinação" (créditos de legenda), repetições em
+  loop e ecos da dica, sem apagar repetições reais de quem fala ("não, não, não"; uma pergunta
+  repetida pela testemunha; "Sim." dito por duas pessoas seguidas).
 
-Se a sua versão do modelo não aceitar dicas, o app usa automaticamente o reconhecimento padrão.
+### Como foi testado
+
+As mudanças foram medidas com áudios em português que têm transcrição oficial (entrevistas
+espontâneas do corpus CORAA/MUPE e frases do FLEURS com ruído e volumes variados, simulando
+pessoas perto e longe do microfone), comparando a taxa de erro de palavras antes e depois.
 
 ## Publicar na internet (grátis)
 
