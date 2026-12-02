@@ -1,5 +1,7 @@
 # Transcrever Áudio
 
+**Acesse o app:** https://detroier-prog.github.io/transcrever-audio/
+
 Extrai o áudio de vídeos, divide em partes e transcreve em texto, com horários clicáveis e
 identificação de falantes. **A inteligência artificial roda no próprio navegador**, então:
 
