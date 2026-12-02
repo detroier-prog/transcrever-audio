@@ -34,6 +34,7 @@ import type { Segment } from "./transcript-format";
 import {
   MODELS,
   SEGMENTATION_MODEL,
+  modelDtypes,
   VOICEPRINT_MODELS,
   type Device,
   type TranscribeOptions,
@@ -79,12 +80,7 @@ function progressFor(id: number) {
 }
 
 function dtypeFor(options: TranscribeOptions, device: Device) {
-  if (device === "wasm") return { encoder_model: "q8", decoder_model_merged: "q8" };
-  const encoder = options.fp16 && options.model !== "base" ? "fp16" : "fp32";
-  // The part that writes the text is kept in 16 bits when the card supports it: 4 bits saves
-  // little space for these models and loses precision in the words chosen.
-  const decoder = options.fp16 ? "fp16" : "q4";
-  return { encoder_model: encoder, decoder_model_merged: decoder };
+  return modelDtypes(options.model, device, options.fp16);
 }
 
 async function loadAsr(id: number, options: TranscribeOptions): Promise<AsrPipeline> {

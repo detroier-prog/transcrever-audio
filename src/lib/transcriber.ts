@@ -1,6 +1,8 @@
 import type { Segment } from "./transcript-format";
 import {
   MODELS,
+  modelDtypes,
+  modelFiles,
   type Device,
   type ModelKey,
   type SpeakerProfile,
@@ -34,14 +36,16 @@ export function detectCapabilities(): Promise<Capabilities> {
   return capabilitiesPromise;
 }
 
-/** Whether a model was already downloaded into this browser's cache. */
-export async function isModelCached(model: ModelKey): Promise<boolean> {
+/** Whether the files this browser will use for a model were already downloaded into its cache. */
+export async function isModelCached(model: ModelKey, caps: Capabilities | null): Promise<boolean> {
   try {
     if (typeof caches === "undefined") return false;
     const cache = await caches.open("transformers-cache");
-    const keys = await cache.keys();
+    const urls = (await cache.keys()).map((req) => req.url);
     const prefix = `/${MODELS[model].id}/`;
-    return keys.some((req) => req.url.includes(prefix) && req.url.includes(".onnx"));
+    if (!caps) return urls.some((url) => url.includes(prefix) && url.includes(".onnx"));
+    const files = modelFiles(modelDtypes(model, caps.webgpu ? "webgpu" : "wasm", caps.fp16));
+    return files.every((file) => urls.some((url) => url.includes(prefix) && url.endsWith(`/${file}`)));
   } catch {
     return false;
   }

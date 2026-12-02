@@ -31,6 +31,27 @@ export const MODELS: Record<
   },
 };
 
+export type Dtypes = { encoder_model: string; decoder_model_merged: string };
+
+/**
+ * Number precision of each part of the model. The part that writes the text (decoder) is kept in
+ * 16 bits when the graphics card supports it: 4 bits saves little space for these models and loses
+ * precision in the words chosen.
+ */
+export function modelDtypes(model: ModelKey, device: Device, fp16: boolean): Dtypes {
+  if (device === "wasm") return { encoder_model: "q8", decoder_model_merged: "q8" };
+  return {
+    encoder_model: fp16 && model !== "base" ? "fp16" : "fp32",
+    decoder_model_merged: fp16 ? "fp16" : "q4",
+  };
+}
+
+/** Names of the model files downloaded for these precisions. */
+export function modelFiles(dtypes: Dtypes): string[] {
+  const suffix = (dtype: string) => (dtype === "fp32" ? "" : dtype === "q8" ? "_quantized" : `_${dtype}`);
+  return Object.entries(dtypes).map(([part, dtype]) => `${part}${suffix(dtype)}.onnx`);
+}
+
 /** Finds when each voice speaks, in 10-second windows. */
 export const SEGMENTATION_MODEL = "onnx-community/pyannote-segmentation-3.0";
 /** Turns a stretch of speech into a "voiceprint", so voices can be recognized across the whole file. */

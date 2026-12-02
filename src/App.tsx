@@ -243,10 +243,10 @@ export default function App() {
   }, []);
 
   const refreshCached = useCallback(() => {
-    void Promise.all((Object.keys(MODELS) as ModelKey[]).map(async (k) => [k, await isModelCached(k)] as const)).then(
+    void Promise.all((Object.keys(MODELS) as ModelKey[]).map(async (k) => [k, await isModelCached(k, caps)] as const)).then(
       (entries) => setCached(Object.fromEntries(entries) as Record<ModelKey, boolean>),
     );
-  }, []);
+  }, [caps]);
   useEffect(refreshCached, [refreshCached]);
 
   const chooseModel = (m: ModelKey) => {
