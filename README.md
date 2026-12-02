@@ -14,12 +14,9 @@ transcreve e fica salvo no navegador. As próximas transcrições começam na ho
 
 | Qualidade   | Modelo                 | Download na 1ª vez | Observação                              |
 | ----------- | ---------------------- | ------------------ | --------------------------------------- |
-| Rápida      | whisper-base           | ≈ 80–190 MB        | áudios limpos                           |
-| Equilibrada | whisper-small          | ≈ 250–490 MB       | recomendada para português              |
+| Rápida      | whisper-base           | ≈ 80–210 MB        | áudios limpos                           |
+| Equilibrada | whisper-small          | ≈ 250–410 MB       | recomendada para português              |
 | Máxima      | whisper-large-v3-turbo | ≈ 1,6 GB           | exige placa de vídeo compatível (WebGPU) |
-
-Na placa de vídeo, a parte do modelo que escreve o texto (o "decodificador") é usada em 16 bits
-quando a placa permite — mais fiel que a versão de 4 bits, com praticamente o mesmo tamanho.
 
 A opção **Identificar falantes** baixa mais dois modelos pequenos (≈ 35 MB no total): um detector de
 vozes (pyannote) e um gerador de "impressão de voz" (WeSpeaker).

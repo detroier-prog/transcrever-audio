@@ -14,13 +14,13 @@ export const MODELS: Record<
     id: "onnx-community/whisper-base",
     label: "Rápida",
     hint: "mais leve; boa para áudios limpos",
-    size: { webgpu: "≈ 190 MB", wasm: "≈ 80 MB" },
+    size: { webgpu: "≈ 210 MB", wasm: "≈ 80 MB" },
   },
   small: {
     id: "onnx-community/whisper-small",
     label: "Equilibrada",
     hint: "recomendada para português",
-    size: { webgpu: "≈ 490 MB", wasm: "≈ 250 MB" },
+    size: { webgpu: "≈ 410 MB", wasm: "≈ 250 MB" },
   },
   turbo: {
     id: "onnx-community/whisper-large-v3-turbo",
@@ -34,16 +34,13 @@ export const MODELS: Record<
 export type Dtypes = { encoder_model: string; decoder_model_merged: string };
 
 /**
- * Number precision of each part of the model. The part that writes the text (decoder) is kept in
- * 16 bits when the graphics card supports it: 4 bits saves little space for these models and loses
- * precision in the words chosen.
+ * Number precision of each part of the model. On the graphics card the part that writes the text
+ * (decoder) runs in 4 bits: in tests with Portuguese audio, 16 bits gave no better transcriptions
+ * and would mean a new download; the part that listens (encoder) needs more precision.
  */
 export function modelDtypes(model: ModelKey, device: Device, fp16: boolean): Dtypes {
   if (device === "wasm") return { encoder_model: "q8", decoder_model_merged: "q8" };
-  return {
-    encoder_model: fp16 && model !== "base" ? "fp16" : "fp32",
-    decoder_model_merged: fp16 ? "fp16" : "q4",
-  };
+  return { encoder_model: fp16 && model !== "base" ? "fp16" : "fp32", decoder_model_merged: "q4" };
 }
 
 /** Names of the model files downloaded for these precisions. */
