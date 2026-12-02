@@ -82,7 +82,7 @@ function dtypeFor(options: TranscribeOptions, device: Device) {
 
 async function loadAsr(id: number, options: TranscribeOptions): Promise<AsrPipeline> {
   let device: Device = options.device;
-  if (MODELS[options.model].needsWebGPU && device !== "webgpu") {
+  if (MODELS[options.model].needsWebGPU && (device !== "webgpu" || !options.fp16)) {
     throw new Error("A qualidade Máxima precisa de uma placa de vídeo compatível (WebGPU). Escolha Equilibrada.");
   }
   const key = `${options.model}|${device}|${options.fp16}`;

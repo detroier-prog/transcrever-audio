@@ -233,14 +233,21 @@ class TranscriberClient {
   }
 }
 
+/** A clear explanation, followed by the original error so the user can report it precisely. */
 function friendlyError(message: string) {
-  if (/fetch|network|Failed to load|404|ERR_/i.test(message)) {
-    return "Não foi possível baixar o modelo de IA. Verifique sua conexão com a internet e tente novamente.";
+  const detail = message.trim().slice(0, 300);
+  let friendly = "";
+  if (/Failed to fetch|NetworkError|net::|ERR_|Load failed|network/i.test(message)) {
+    friendly =
+      "Não foi possível baixar o modelo de IA. Verifique a internet. Redes de empresas e órgãos públicos às vezes " +
+      "bloqueiam o site huggingface.co, de onde o modelo é baixado — tente outra rede (ex.: o 4G do celular).";
+  } else if (/memory|OOM|allocation|out of bounds|Aborted\(/i.test(message)) {
+    friendly = "Faltou memória para transcrever. Feche outras abas, escolha a qualidade Rápida ou use partes menores.";
+  } else if (/404|not found|could not locate|Unsupported model/i.test(message)) {
+    friendly = "Um arquivo do modelo de IA não foi encontrado. Tente outra qualidade de transcrição.";
   }
-  if (/memory|OOM|allocation|out of bounds/i.test(message)) {
-    return "Faltou memória para transcrever. Feche outras abas, escolha a qualidade Rápida ou use partes menores.";
-  }
-  return message || "Erro ao transcrever o áudio.";
+  if (!friendly) return detail || "Erro ao transcrever o áudio.";
+  return `${friendly}\nDetalhe técnico: ${detail}`;
 }
 
 export const transcriber = new TranscriberClient();

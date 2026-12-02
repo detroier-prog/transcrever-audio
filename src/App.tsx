@@ -238,7 +238,7 @@ export default function App() {
   useEffect(() => {
     void detectCapabilities().then((c) => {
       setCaps(c);
-      if (!c.webgpu) setModel((m) => (MODELS[m].needsWebGPU ? "small" : m));
+      if (!c.webgpu || !c.fp16) setModel((m) => (MODELS[m].needsWebGPU ? "small" : m));
     });
   }, []);
 
@@ -1214,7 +1214,7 @@ export default function App() {
         {error && (
           <div
             role="alert"
-            className="mt-4 rounded-xl border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm text-destructive"
+            className="mt-4 whitespace-pre-line break-words rounded-xl border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm text-destructive"
           >
             {error}
           </div>
@@ -1434,7 +1434,8 @@ function EngineSettings({
           </p>
           <div className="grid grid-cols-3 gap-1 rounded-xl border border-border bg-muted/40 p-1" role="radiogroup">
             {keys.map((k) => {
-              const unavailable = !!MODELS[k].needsWebGPU && caps !== null && !caps.webgpu;
+              // "Máxima" needs a GPU with 16-bit support; otherwise it would need a 2.4 GB model.
+              const unavailable = !!MODELS[k].needsWebGPU && caps !== null && (!caps.webgpu || !caps.fp16);
               return (
                 <button
                   key={k}
