@@ -16,6 +16,8 @@ export function ContextPanel({
   onVocabulary,
   autoCorrect,
   onAutoCorrect,
+  review,
+  onReview,
   rules,
   onRules,
   disabled,
@@ -28,6 +30,9 @@ export function ContextPanel({
   onVocabulary: (v: string) => void;
   autoCorrect: boolean;
   onAutoCorrect: (v: boolean) => void;
+  /** Also fix words that do not exist or do not make sense (language model). */
+  review: boolean;
+  onReview: (v: boolean) => void;
   rules: string;
   onRules: (v: string) => void;
   disabled: boolean;
@@ -135,6 +140,27 @@ export function ContextPanel({
               </span>
             </span>
           </label>
+          {autoCorrect && (
+            <label className="flex items-start gap-2.5 border-t border-border pt-3 text-sm">
+              <input
+                type="checkbox"
+                checked={review}
+                onChange={(e) => onReview(e.target.checked)}
+                className="mt-0.5 size-4 accent-primary"
+              />
+              <span>
+                <span className="font-medium text-foreground">
+                  Também corrigir palavras que não existem ou não fazem sentido na frase
+                </span>
+                <span className="block text-xs text-muted-foreground">
+                  Ex.: “depoimeto” → “depoimento”, “a seção da Câmara” → “a sessão da Câmara”, “mandato de busca” →
+                  “mandado de busca”. Uma IA de linguagem confere cada caso pelo sentido da frase e só troca quando tem
+                  segurança; o que não dá para corrigir com segurança fica apontado. Tudo vai para o relatório, com o
+                  horário, para conferência. Baixa ≈ 280 MB na primeira vez e roda depois da transcrição.
+                </span>
+              </span>
+            </label>
+          )}
           {autoCorrect && (
             <Field
               label={`Regras de correção${ruleCount ? ` (${ruleCount})` : ""} — uma por linha: errado → certo`}

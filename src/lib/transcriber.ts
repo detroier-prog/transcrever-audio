@@ -1,4 +1,5 @@
 import type { Segment } from "./transcript-format";
+import type { ReviewItem } from "./word-review";
 import {
   MODELS,
   modelDtypes,
@@ -149,6 +150,7 @@ class TranscriberClient {
             callbacks.onLanguage?.(msg.language);
             return;
           case "diarize-progress":
+          case "review-progress":
             callbacks.onProgress?.(msg.done, msg.total);
             return;
           case "error":
@@ -221,6 +223,22 @@ class TranscriberClient {
       {},
       (msg) => (msg.type === "clustered" ? { value: { labels: msg.labels, registry: msg.registry } } : undefined),
     );
+  }
+
+  /**
+   * Reviews the words of the transcript: words that do not exist or do not make sense in the
+   * sentence. Returns the changes and the words to check (nothing is applied here).
+   */
+  review(text: string, terms: string[], callbacks: TranscribeCallbacks = {}): Promise<ReviewItem[]> {
+    const baseUrl = new URL(import.meta.env.BASE_URL, window.location.href).href;
+    return this.run({ type: "review", text, baseUrl, terms }, [], callbacks, (msg) =>
+      msg.type === "reviewed" ? { value: msg.items } : undefined,
+    );
+  }
+
+  /** Ends a running word review early; it still returns what it has checked so far. */
+  stopReview() {
+    this.worker?.postMessage({ type: "stop-review", id: 0 });
   }
 
   /** Stops the current work immediately (the models are reloaded from cache next time). */

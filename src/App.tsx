@@ -5,6 +5,7 @@ import { AtaPanel } from "@/components/AtaPanel";
 import { ContextPanel } from "@/components/ContextPanel";
 import type { AtaInfo } from "@/lib/ata";
 import { autoCorrect, buildHint, contextTerms, parseRules, type Correction } from "@/lib/autocorrect";
+import { applyReview, type ReviewItem } from "@/lib/word-review";
 import { loadHearing, participantNames, saveHearing } from "@/lib/hearing";
 import { compressSpeech } from "@/lib/audio-compress";
 import { buildTranscriptHtml } from "@/lib/export-transcript";
@@ -253,6 +254,16 @@ export default function App() {
     setCorrectionRules(v);
     saveSetting("transcrever.rules", v);
   };
+  const [reviewOn, setReviewOn] = useState(() => readText("transcrever.review") === "1");
+  const chooseReview = (v: boolean) => {
+    setReviewOn(v);
+    saveSetting("transcrever.review", v ? "1" : "0");
+  };
+  /** Result of the word review (words that do not exist or do not make sense). */
+  const [review, setReview] = useState<{ items: ReviewItem[]; base: string } | null>(null);
+  const [reviewUndone, setReviewUndone] = useState<Set<string>>(() => new Set());
+  const [reviewState, setReviewState] = useState({ running: false, done: 0, total: 0, loaded: 0, bytes: 0, error: "" });
+  const autoReviewPending = useRef(false);
   /** Corrections the user undid. */
   const [undoneCorrections, setUndoneCorrections] = useState<Set<string>>(() => new Set());
   /** After a manual edit of the text, corrections are part of it and no longer re-applied. */
@@ -270,7 +281,11 @@ export default function App() {
     const text = undoneCorrections.size ? autoCorrect(rawTranscript, terms, rules, undoneCorrections).text : full.text;
     return { text, all: full.corrections };
   }, [autoCorrectOn, correctionsFrozen, status, rawTranscript, terms, rules, undoneCorrections]);
-  const transcript = correction.text;
+  const reviewActive = autoCorrectOn && reviewOn && !correctionsFrozen && status !== "transcribing";
+  const transcript = useMemo(
+    () => (reviewActive && review ? applyReview(correction.text, review.items, reviewUndone) : correction.text),
+    [reviewActive, review, correction.text, reviewUndone],
+  );
 
   /* ----- Transcription engine settings ----- */
   const [model, setModel] = useState<ModelKey>(() =>
@@ -514,6 +529,10 @@ export default function App() {
       setAtaOpen(false);
       setCorrectionsFrozen(false);
       setUndoneCorrections(new Set());
+      setReview(null);
+      setReviewUndone(new Set());
+      setReviewState({ running: false, done: 0, total: 0, loaded: 0, bytes: 0, error: "" });
+      autoReviewPending.current = false;
       setDetectedLanguage(null);
       setPlaybackSources(items.map((s) => ({ blob: s.blob, label: s.label, offset: s.offset })));
       setRecording({ name: recordingName || items[0]!.name, duration: 0 });
@@ -589,6 +608,7 @@ export default function App() {
         setProgress(null);
         setActivePart(null);
         if (combined.replace(/— Parte \d+ —/g, "").trim()) {
+          autoReviewPending.current = true;
           setStatus("done");
         } else {
           setError("Não foi possível reconhecer fala neste áudio. Tente um áudio mais limpo ou outra qualidade.");
@@ -621,6 +641,38 @@ export default function App() {
       vocabulary,
     ],
   );
+
+  /** Reviews the words of the (already corrected) transcript in the background. */
+  const runReview = useCallback(async () => {
+    const text = correction.text;
+    if (!text.trim()) return;
+    setReviewState({ running: true, done: 0, total: 0, loaded: 0, bytes: 0, error: "" });
+    try {
+      const keep = [
+        ...participants,
+        ...vocabulary
+          .split(/[,;\n]/)
+          .map((t) => t.trim())
+          .filter(Boolean),
+      ];
+      const items = await transcriber.review(text, keep, {
+        onDownload: (loaded, bytes) => setReviewState((s) => ({ ...s, loaded, bytes })),
+        onProgress: (done, total) => setReviewState((s) => ({ ...s, done, total })),
+      });
+      setReview({ items, base: text });
+      setReviewUndone(new Set());
+      setReviewState((s) => ({ ...s, running: false }));
+    } catch (e) {
+      const message = e instanceof TranscriptionCancelled ? "" : e instanceof Error ? e.message : "Erro na revisão.";
+      setReviewState((s) => ({ ...s, running: false, error: message }));
+    }
+  }, [correction.text, participants, vocabulary]);
+
+  useEffect(() => {
+    if (!autoReviewPending.current || status !== "done") return;
+    autoReviewPending.current = false;
+    if (autoCorrectOn && reviewOn && !correctionsFrozen) void runReview();
+  }, [status, autoCorrectOn, reviewOn, correctionsFrozen, runReview]);
 
   const cancelWork = useCallback(() => {
     cancelledRef.current = true;
@@ -992,6 +1044,8 @@ export default function App() {
           onVocabulary={chooseVocabulary}
           autoCorrect={autoCorrectOn}
           onAutoCorrect={chooseAutoCorrect}
+          review={reviewOn}
+          onReview={chooseReview}
           rules={correctionRules}
           onRules={chooseRules}
           disabled={busy}
@@ -1357,6 +1411,34 @@ export default function App() {
                     else next.add(key);
                     return next;
                   })
+                }
+              />
+            )}
+            {reviewActive && rawTranscript && (
+              <ReviewPanel
+                review={review}
+                state={reviewState}
+                undone={reviewUndone}
+                stale={!!review && review.base !== correction.text}
+                multipart={sources.length > 1}
+                onRun={() => void runReview()}
+                onStop={() => transcriber.stopReview()}
+                onListen={(item) => item.seconds !== null && seekTo(item.part, item.seconds)}
+                onToggle={(key) =>
+                  setReviewUndone((prev) => {
+                    const next = new Set(prev);
+                    if (next.has(key)) next.delete(key);
+                    else next.add(key);
+                    return next;
+                  })
+                }
+                onReport={() =>
+                  downloadBlob(
+                    new Blob([correctionReport(recording.name, correction.all, undoneCorrections, review, reviewUndone, sources.length > 1)], {
+                      type: "text/plain;charset=utf-8",
+                    }),
+                    `relatorio-correcoes-${new Date().toISOString().slice(0, 10)}.txt`,
+                  )
                 }
               />
             )}
@@ -2060,6 +2142,175 @@ function CorrectionsPanel({
           );
         })}
       </ul>
+    </details>
+  );
+}
+
+const REVIEW_KIND: Record<ReviewItem["kind"], string> = {
+  inexistente: "palavra inexistente",
+  contexto: "fora de contexto",
+  verificar: "não reconhecida — confira",
+};
+
+function stampOf(item: ReviewItem, multipart: boolean) {
+  const time = item.seconds === null ? "" : formatStamp(item.seconds);
+  return multipart ? `Parte ${item.part + 1} ${time}`.trim() : time;
+}
+
+/** Plain-text report of every automatic change, for checking (and keeping with the minutes). */
+function correctionReport(
+  file: string,
+  corrections: Correction[],
+  undoneCorrections: Set<string>,
+  review: { items: ReviewItem[] } | null,
+  undone: Set<string>,
+  multipart: boolean,
+): string {
+  const lines = [`Relatório de correções automáticas — ${new Date().toLocaleString("pt-BR")}`];
+  if (file) lines.push(`Gravação: ${file}`);
+  lines.push("", "Nomes, termos e regras:");
+  if (!corrections.length) lines.push("  (nenhuma)");
+  for (const c of corrections) {
+    lines.push(`  ${undoneCorrections.has(c.key) ? "[DESFEITA] " : ""}"${c.from}" → "${c.to}" — ${c.count}× (${c.kind})`);
+  }
+  lines.push("", "Revisão de palavras (inexistentes ou fora de contexto):");
+  if (!review?.items.length) lines.push("  (nenhuma)");
+  for (const item of review?.items ?? []) {
+    const what = item.to ? `"${item.from}" → "${item.to}"` : `"${item.from}"`;
+    lines.push(
+      `  ${undone.has(item.key) ? "[DESFEITA] " : ""}${stampOf(item, multipart)} ${what} — ${REVIEW_KIND[item.kind]} — ${item.snippet}`,
+    );
+  }
+  return lines.join("\n") + "\n";
+}
+
+function ReviewPanel({
+  review,
+  state,
+  undone,
+  stale,
+  multipart,
+  onRun,
+  onStop,
+  onListen,
+  onToggle,
+  onReport,
+}: {
+  review: { items: ReviewItem[] } | null;
+  state: { running: boolean; done: number; total: number; loaded: number; bytes: number; error: string };
+  undone: Set<string>;
+  stale: boolean;
+  multipart: boolean;
+  onRun: () => void;
+  onStop: () => void;
+  onListen: (item: ReviewItem) => void;
+  onToggle: (key: string) => void;
+  onReport: () => void;
+}) {
+  const box = "mb-4 space-y-3 rounded-2xl border border-border bg-muted/40 p-4";
+  if (state.running) {
+    const downloading = state.bytes > 0 && state.loaded < state.bytes;
+    const ratio = downloading ? state.loaded / state.bytes : state.total ? state.done / state.total : 0;
+    return (
+      <section className={box} aria-label="Revisão de palavras" aria-live="polite">
+        <div className="flex items-center justify-between gap-3">
+          <p className="text-sm text-foreground">
+            {downloading
+              ? `Baixando a IA de revisão (só na primeira vez) · ${Math.round(state.loaded / 1e6)} de ${Math.round(state.bytes / 1e6)} MB`
+              : state.total
+                ? `Revisando palavras · ${state.done} de ${state.total}`
+                : "Preparando a revisão de palavras…"}
+          </p>
+          <Button variant="ghost" size="sm" onClick={onStop}>
+            Parar
+          </Button>
+        </div>
+        <div className="h-1.5 overflow-hidden rounded-full bg-muted">
+          <div className="h-full rounded-full bg-primary transition-[width]" style={{ width: `${Math.max(2, ratio * 100)}%` }} />
+        </div>
+      </section>
+    );
+  }
+  if (!review) {
+    return (
+      <section className={box} aria-label="Revisão de palavras">
+        <p className="text-sm text-foreground">
+          {state.error ? `A revisão de palavras falhou: ${state.error}` : "A revisão de palavras ainda não foi feita."}
+        </p>
+        <Button size="sm" variant="outline" onClick={onRun}>
+          {state.error ? "Tentar de novo" : "Revisar palavras agora"}
+        </Button>
+      </section>
+    );
+  }
+  const changed = review.items.filter((i) => i.to && !undone.has(i.key)).length;
+  const interrupted = state.total > 0 && state.done < state.total;
+  const toCheck = review.items.filter((i) => !i.to).length;
+  return (
+    <details className={box} open aria-label="Revisão de palavras">
+      <summary className="cursor-pointer text-sm font-medium text-foreground">
+        Revisão de palavras: {changed} {changed === 1 ? "trocada" : "trocadas"}
+        {toCheck ? ` · ${toCheck} para conferir` : ""}
+        <span className="ml-2 text-xs font-normal text-muted-foreground">clique no horário para ouvir o trecho</span>
+      </summary>
+      {interrupted && (
+        <p className="text-xs text-muted-foreground">
+          Revisão interrompida: {state.done} de {state.total} palavras conferidas (as inexistentes e as trocas menos comuns
+          vêm primeiro). Use “Revisar de novo” para conferir todas.
+        </p>
+      )}
+      {review.items.length === 0 ? (
+        <p className="text-xs text-muted-foreground">Nenhuma palavra inexistente ou fora de contexto foi encontrada.</p>
+      ) : (
+        <ul className="space-y-2">
+          {review.items.map((item) => {
+            const off = undone.has(item.key);
+            return (
+              <li key={item.key} className="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-sm">
+                <button
+                  type="button"
+                  onClick={() => onListen(item)}
+                  disabled={item.seconds === null}
+                  title="Ouvir este trecho"
+                  className="shrink-0 rounded-md bg-primary/10 px-1.5 py-0.5 font-mono text-[0.75em] text-primary hover:bg-primary/20 disabled:opacity-40"
+                >
+                  {stampOf(item, multipart) || "—"}
+                </button>
+                {item.to ? (
+                  <span>
+                    <span className={off ? "text-foreground" : "text-muted-foreground line-through"}>{item.from}</span>
+                    <span aria-hidden="true" className="mx-1 text-muted-foreground">→</span>
+                    <span className={off ? "text-muted-foreground line-through" : "font-medium text-foreground"}>{item.to}</span>
+                  </span>
+                ) : (
+                  <span className="font-medium text-foreground">{item.from}</span>
+                )}
+                <span className={`text-xs ${item.kind === "verificar" ? "text-destructive" : "text-muted-foreground"}`}>
+                  {REVIEW_KIND[item.kind]}
+                </span>
+                {item.to && (
+                  <button
+                    type="button"
+                    onClick={() => onToggle(item.key)}
+                    className="ml-auto text-xs text-primary underline-offset-2 hover:underline"
+                  >
+                    {off ? "Refazer" : "Desfazer"}
+                  </button>
+                )}
+                <span className="basis-full text-xs text-muted-foreground">{item.snippet}</span>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      <div className="flex flex-wrap gap-3 pt-1">
+        <button type="button" onClick={onReport} className="text-xs text-primary underline-offset-2 hover:underline">
+          Baixar relatório de correções (.txt)
+        </button>
+        <button type="button" onClick={onRun} className="text-xs text-muted-foreground underline-offset-2 hover:underline">
+          {stale ? "O texto mudou — revisar de novo" : "Revisar de novo"}
+        </button>
+      </div>
     </details>
   );
 }

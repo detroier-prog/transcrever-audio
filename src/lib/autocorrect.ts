@@ -115,8 +115,8 @@ function levenshtein(a: string, b: string): number {
 const similarity = (a: string, b: string) => 1 - levenshtein(a, b) / Math.max(a.length, b.length, 1);
 
 /** Parts of the transcript that must never change: times, part headers, speaker labels. */
-const PROTECTED = /\[\d{1,2}:\d{2}(?::\d{2})?\]|^[ \t]*[—–-][ \t]*Parte[ \t]+\d+[ \t]*[—–-][ \t]*$|Falante \d+:/gm;
-const WORD = /[\p{L}\p{N}][\p{L}\p{N}'’]*(?:-[\p{L}\p{N}]+)*/gu;
+export const PROTECTED = /\[\d{1,2}:\d{2}(?::\d{2})?\]|^[ \t]*[—–-][ \t]*Parte[ \t]+\d+[ \t]*[—–-][ \t]*$|Falante \d+:/gm;
+export const WORD = /[\p{L}\p{N}][\p{L}\p{N}'’]*(?:-[\p{L}\p{N}]+)*/gu;
 
 type Token = { start: number; end: number; folded: string };
 

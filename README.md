@@ -66,6 +66,25 @@ conservadora de propósito — numa ata, o sentido do que foi dito não pode mud
 palavras comuns parecidas (ex.: "oitava" não vira "oitiva"), nem em horários e falantes. Cada
 correção aparece numa lista abaixo da transcrição e pode ser desfeita (ou refeita).
 
+**Revisão de palavras (opcional, dentro da mesma autorização):** marcando também "Também corrigir
+palavras que não existem ou não fazem sentido na frase", depois da transcrição o app confere:
+
+- **palavras que não existem** em português (ex.: "depoimeto" → "depoimento", "Voce" → "Você"),
+  usando o corretor ortográfico Hunspell com o dicionário VERO (o mesmo do LibreOffice);
+- **palavras que existem mas não fazem sentido ali**, entre pares que soam iguais ou quase
+  (ex.: "a seção da Câmara" → "sessão", "mandato de busca" → "mandado", "concerto do carro" →
+  "conserto", "foi caçado pelo tribunal" → "cassado").
+
+Uma IA de linguagem (XLM-RoBERTa, ≈ 280 MB na primeira vez, roda no navegador) avalia qual palavra
+cabe na frase e só troca quando tem segurança: num conjunto de teste com frases de audiência, acertou
+os erros e não alterou nenhuma frase correta (ex.: "o tráfico de drogas", "a seção de protocolo"
+ficam como estão). Palavras que não existem e não têm substituta segura são só **apontadas** para
+conferência. O relatório lista cada caso com o horário (clique para ouvir), o trecho, a palavra
+original e a corrigida, com "Desfazer"; dá para baixar o relatório em .txt. A revisão começa
+sozinha ao fim da transcrição; o botão "Parar" mantém o que já foi conferido (palavras inexistentes e
+trocas menos comuns vêm primeiro). No processador leva cerca de 1 a 2 segundos por palavra
+suspeita.
+
 **Horário de cada frase:** quando a IA devolve um trecho longo com várias frases, o app separa as
 frases e estima o início de cada uma pelo momento em que a voz recomeça depois de uma pausa — em
 geral com diferença de menos de 1 segundo.
@@ -170,6 +189,10 @@ mais ou menos o tempo do próprio áudio na qualidade Equilibrada. No celular fu
   trechos de até 30 s cortados nas pausas, ignora silêncio, detecta o idioma e reconhece as vozes.
 - `src/lib/speakers.ts` — agrupa as impressões de voz de todas as partes em falantes.
 - `src/lib/segment-tools.ts` — lê a saída da IA, limpa erros comuns e divide frases entre falantes.
+- `src/lib/autocorrect.ts` — correção de nomes e termos do contexto e regras do usuário.
+- `src/lib/word-review.ts`, `src/lib/masked-scorer.ts`, `src/lib/confusions.ts` — revisão de palavras
+  inexistentes ou fora de contexto.
+- `scripts/gerar-lexico.py` — gera o léxico em `public/lexico/` (veja os créditos abaixo).
 - `src/lib/transcript-format.ts` — organiza o texto em parágrafos com `[mm:ss]` e `Falante N:`.
 - `src/lib/export-transcript.ts` — gera a transcrição interativa (um único arquivo HTML com o áudio dentro).
 - `src/lib/ata.ts`, `src/lib/ata-docx.ts`, `src/components/AtaPanel.tsx` — a ata de audiência (texto, HTML e Word).
@@ -182,3 +205,13 @@ mais ou menos o tempo do próprio áudio na qualidade Equilibrada. No celular fu
   muito parecidas, falas muito curtas (“sim”, “aham”) ou pessoas falando ao mesmo tempo.
 - O primeiro uso precisa de internet para baixar o modelo (de huggingface.co).
 - Arquivos muito longos usam bastante memória; se o navegador travar, use partes menores ou a qualidade Rápida.
+
+## Créditos e licenças dos dados
+
+- **Dicionário VERO** (Verificador Ortográfico Livre, Raimundo Santos Moura) — LGPL-3.0 / MPL-2.0,
+  via pacote `dictionary-pt` (wooorm/dictionaries). Arquivos `public/lexico/pt_BR.*.gz`.
+- **Frequências de palavras**: wordfreq (Robyn Speer), dados sob CC BY-SA 4.0. Arquivo
+  `public/lexico/palavras-pt.tsv.gz` (palavras confirmadas pelo VERO, com a frequência).
+- **Hunspell no navegador**: `hunspell-asm` (MIT).
+- **Modelos de IA** (baixados do Hugging Face no primeiro uso): Whisper (OpenAI, MIT), pyannote
+  segmentation 3.0 (MIT), WeSpeaker ResNet34 (Apache-2.0), XLM-RoBERTa base (MIT).

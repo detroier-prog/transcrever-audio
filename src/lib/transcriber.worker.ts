@@ -30,10 +30,13 @@ import {
   splitSentences,
   type RawSegment,
 } from "./segment-tools";
+import { MaskedScorer } from "./masked-scorer";
 import { clusterSpeakers } from "./speakers";
+import { reviewText, type WordChecker } from "./word-review";
 import type { Segment } from "./transcript-format";
 import {
   MODELS,
+  REVIEW_MODEL,
   SEGMENTATION_MODEL,
   modelDtypes,
   VOICEPRINT_MODELS,
@@ -914,13 +917,92 @@ async function transcribe(id: number, audio: Float32Array, options: TranscribeOp
   post({ type: "done", id, language, context });
 }
 
+/* ------------------------------------------------------------------ */
+/* Reviewing the words (after transcription)                           */
+/* ------------------------------------------------------------------ */
+
+let checker: WordChecker | null = null;
+let scorer: MaskedScorer | null = null;
+/** Set by a "stop-review" message: the review ends and returns what it has checked so far. */
+let reviewStopRequested = false;
+
+/**
+ * Fetches a .gz text file. Some servers send it as is, others already unpacked (they mark .gz
+ * files as "Content-Encoding: gzip" and the browser unpacks them): the first bytes tell which.
+ */
+async function fetchGzipText(url: string): Promise<string> {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Não foi possível carregar o dicionário ${url.split("/").pop()} (${res.status}).`);
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  if (bytes[0] !== 0x1f || bytes[1] !== 0x8b) return new TextDecoder().decode(bytes);
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+  return new Response(stream).text();
+}
+
+/** Portuguese spelling: common words from a list, everything else asked to Hunspell (VERO dictionary). */
+async function loadChecker(baseUrl: string): Promise<WordChecker> {
+  if (checker) return checker;
+  const [list, aff, dic, { loadModule }] = await Promise.all([
+    fetchGzipText(`${baseUrl}lexico/palavras-pt.tsv.gz`),
+    fetchGzipText(`${baseUrl}lexico/pt_BR.aff.gz`),
+    fetchGzipText(`${baseUrl}lexico/pt_BR.dic.gz`),
+    import("hunspell-asm"),
+  ]);
+  const known = new Set<string>();
+  for (const line of list.split("\n")) {
+    if (!line || line.startsWith("#")) continue;
+    known.add(line.slice(0, line.indexOf("\t")));
+  }
+  const factory = await loadModule();
+  const encoder = new TextEncoder();
+  const hunspell = factory.create(
+    factory.mountBuffer(encoder.encode(aff), "pt_BR.aff"),
+    factory.mountBuffer(encoder.encode(dic), "pt_BR.dic"),
+  );
+  checker = {
+    isWord: (word) => known.has(word.toLowerCase()) || hunspell.spell(word),
+    suggest: (word) => hunspell.suggest(word),
+  };
+  return checker;
+}
+
+async function review(id: number, text: string, baseUrl: string, terms: string[]) {
+  reviewStopRequested = false;
+  post({ type: "stage", id, stage: "reviewing" });
+  // Free the speech model's memory: the language model needs room (the speech model reloads from cache).
+  if (asr) {
+    await asr.dispose?.().catch?.(() => undefined);
+    asr = null;
+    asrKey = "";
+  }
+  const [words, model] = await Promise.all([
+    loadChecker(baseUrl),
+    scorer ?? MaskedScorer.load(REVIEW_MODEL, { device: "wasm", dtype: "q8", progress_callback: progressFor(id) }),
+  ]);
+  scorer = model;
+  const items = await reviewText(text, {
+    checker: words,
+    scorer: model,
+    protectedTerms: terms,
+    onProgress: (done, total) => post({ type: "review-progress", id, done, total }),
+    stop: () => reviewStopRequested,
+  });
+  post({ type: "reviewed", id, items });
+}
+
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   const msg = event.data;
+  if (msg.type === "stop-review") {
+    reviewStopRequested = true;
+    return;
+  }
   try {
     if (msg.type === "transcribe") {
       await transcribe(msg.id, msg.audio, msg.options);
     } else if (msg.type === "diarize") {
       await diarize(msg.id, msg.audio);
+    } else if (msg.type === "review") {
+      await review(msg.id, msg.text, msg.baseUrl, msg.terms);
     } else if (msg.type === "cluster") {
       const { labels, registry } = clusterSpeakers(msg.embeddings, msg.durations, {
         numSpeakers: msg.numSpeakers,

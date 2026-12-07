@@ -1,5 +1,6 @@
 import type { SpeakerProfile } from "./speakers";
 import type { Segment } from "./transcript-format";
+import type { ReviewItem } from "./word-review";
 
 export type { SpeakerProfile };
 
@@ -92,7 +93,10 @@ export type TranscribeOptions = {
   context?: string;
 };
 
-export type Stage = "loading" | "diarizing" | "grouping" | "detecting" | "transcribing";
+export type Stage = "loading" | "diarizing" | "grouping" | "detecting" | "transcribing" | "reviewing";
+
+/** "Fill in the blank" language model that judges whether a word makes sense in its sentence. */
+export const REVIEW_MODEL = "Xenova/xlm-roberta-base";
 
 export type WorkerRequest =
   | { type: "transcribe"; id: number; audio: Float32Array; options: TranscribeOptions }
@@ -104,6 +108,16 @@ export type WorkerRequest =
       durations: number[];
       numSpeakers: number | null;
       registry: SpeakerProfile[];
+    }
+  | { type: "stop-review"; id: number }
+  | {
+      type: "review";
+      id: number;
+      text: string;
+      /** Address of the site, to fetch the dictionary files. */
+      baseUrl: string;
+      /** Names and terms of the context: never changed. */
+      terms: string[];
     };
 
 export type WorkerEvent =
@@ -125,4 +139,6 @@ export type WorkerEvent =
       voiceprints: boolean;
     }
   | { type: "clustered"; id: number; labels: number[]; registry: SpeakerProfile[] }
+  | { type: "review-progress"; id: number; done: number; total: number }
+  | { type: "reviewed"; id: number; items: ReviewItem[] }
   | { type: "error"; id: number; message: string };

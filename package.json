@@ -12,6 +12,7 @@
     "@ffmpeg/util": "^0.12.2",
     "@huggingface/transformers": "^4.3.2",
     "docx": "^9.16.2",
+    "hunspell-asm": "^4.0.2",
     "mediabunny": "^1.66.5",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
@@ -21,6 +22,7 @@
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.0",
+    "dictionary-pt": "^4.0.0",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.0.2",
     "vite": "^8.4.0"
