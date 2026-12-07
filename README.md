@@ -45,6 +45,31 @@ dividido na pontuação mais próxima do momento em que a voz muda.
   (ou "Novo falante").
 - **Corrigir o texto:** o botão "Corrigir texto" abre o texto para edição.
 
+## Contexto da audiência e correção automática
+
+Antes de transcrever, abra **"Contexto da audiência (opcional)"** e informe:
+
+- **Finalidade e processo** (ex.: "oitiva de testemunhas", "PAD nº 12/2026");
+- **Participantes**: membros da comissão e demais pessoas, com a função de cada um;
+- **Assunto da conversa**, em uma ou duas frases;
+- **Outros nomes e termos** (siglas, empresas, lugares, palavras técnicas).
+
+Esse contexto é passado à IA como dica: ela passa a escrever certo os nomes e os termos e a
+pontuar melhor. Os mesmos dados já preenchem a ata (comissão, presentes, finalidade) e sugerem o
+número de pessoas para a identificação de falantes.
+
+**Correção automática (só com a sua autorização):** marcando "Autorizo corrigir palavras
+automaticamente", o app corrige a grafia dos nomes dos participantes e dos termos informados
+(ex.: "Paulo da Faria" → "Paulo de Faria", "joao" → "João", "licitacao" → "licitação") e aplica
+as suas **regras** "errado → certo", que ficam salvas para as próximas audiências. É
+conservadora de propósito — numa ata, o sentido do que foi dito não pode mudar: não mexe em
+palavras comuns parecidas (ex.: "oitava" não vira "oitiva"), nem em horários e falantes. Cada
+correção aparece numa lista abaixo da transcrição e pode ser desfeita (ou refeita).
+
+**Horário de cada frase:** quando a IA devolve um trecho longo com várias frases, o app separa as
+frases e estima o início de cada uma pelo momento em que a voz recomeça depois de uma pausa — em
+geral com diferença de menos de 1 segundo.
+
 ## Ata de audiência
 
 Ao final da transcrição, o botão **"Transformar em ata de audiência"** abre um formulário:

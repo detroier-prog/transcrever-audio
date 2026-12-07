@@ -27,6 +27,7 @@ import {
   repetitionScore,
   sameSentence,
   sentenceLength,
+  splitSentences,
   type RawSegment,
 } from "./segment-tools";
 import { clusterSpeakers } from "./speakers";
@@ -463,8 +464,12 @@ async function detectLanguage(model: AsrPipeline, audio: Float32Array, windows: 
 /* Recognizing what is said                                            */
 /* ------------------------------------------------------------------ */
 
-const MAX_VOCABULARY_TOKENS = 60;
-const MAX_CONTEXT_TOKENS = 120;
+/**
+ * The hint can use ~221 tokens (448 positions − 224 for the new text − the start codes):
+ * the context of the hearing (names first), then the end of the previous text.
+ */
+const MAX_VOCABULARY_TOKENS = 110;
+const MAX_CONTEXT_TOKENS = 110;
 /** Whisper hears 30 seconds at a time and writes at most 224 pieces of text for them. */
 const CHUNK_SECONDS = 30;
 const MAX_NEW_TOKENS = 224;
@@ -573,11 +578,14 @@ function promptTokens(model: AsrPipeline, language: string, vocabulary: string, 
   if (sot == null || langId == null || taskId == null) throw new Error("O modelo não informou os códigos de idioma.");
   const prefix = [sot, langId, taskId];
   const prev = config.prev_sot_token_id ?? tokenizer.convert_tokens_to_ids("<|startofprev|>");
-  const encode = (text: string, max: number) =>
-    text.trim() ? (tokenizer.encode(` ${text.trim()}`, { add_special_tokens: false }) as number[]).slice(-max) : [];
-  const hint = [...encode(vocabulary, MAX_VOCABULARY_TOKENS), ...encode(context, MAX_CONTEXT_TOKENS)].filter(
-    (t) => t < tokenizer.timestamp_begin,
-  );
+  const encode = (text: string) =>
+    text.trim() ? (tokenizer.encode(` ${text.trim()}`, { add_special_tokens: false }) as number[]) : [];
+  const hint = [
+    // The context of the hearing starts with the names (most useful): keep its beginning.
+    ...encode(vocabulary).slice(0, MAX_VOCABULARY_TOKENS),
+    // The previous text: keep its end, right before the new audio.
+    ...encode(context).slice(-MAX_CONTEXT_TOKENS),
+  ].filter((t) => t < tokenizer.timestamp_begin);
   return prev != null && hint.length > 0 ? [prev, ...hint, ...prefix] : prefix;
 }
 
@@ -844,6 +852,11 @@ async function transcribe(id: number, audio: Float32Array, options: TranscribeOp
   const energies = frameRms(audio);
   const detected = await speechFrames(id, audio, energies);
   const speech = detected ? withClearSound(detected, energies) : null;
+  // Moments the voice starts again after a pause: used to time each sentence of long chunks.
+  const onsets: number[] = [];
+  if (speech) {
+    for (let f = 1; f < speech.length; f++) if (speech[f] && !speech[f - 1]) onsets.push((f * FRAME) / SAMPLE_RATE);
+  }
   const windows = planWindows(audio, energies, speech);
 
   let language = options.language;
@@ -878,15 +891,17 @@ async function transcribe(id: number, audio: Float32Array, options: TranscribeOp
         if (sameSentence(text, lastText) && sentenceLength(text) >= 20) continue;
         lastText = text;
         kept.push(text);
-        const absolute = { start: seg.start, end: seg.end, text };
-        if (!turns) {
-          segments.push(absolute);
-          continue;
-        }
-        for (const piece of attributeSpeakers(absolute, turns)) {
-          const speaker = piece.speaker ?? lastSpeaker ?? 1;
-          segments.push({ ...piece, speaker });
-          lastSpeaker = speaker;
+        // One time per sentence, even when Whisper returns a long chunk.
+        for (const sentence of splitSentences({ start: seg.start, end: seg.end, text }, onsets)) {
+          if (!turns) {
+            segments.push(sentence);
+            continue;
+          }
+          for (const piece of attributeSpeakers(sentence, turns)) {
+            const speaker = piece.speaker ?? lastSpeaker ?? 1;
+            segments.push({ ...piece, speaker });
+            lastSpeaker = speaker;
+          }
         }
       }
       // The end of what was just said becomes the hint for the next window (only if it looked right).

@@ -264,3 +264,57 @@ export function attributeSpeakers(segment: RawSegment, turns: SpeakerTurn[], dep
   }
   return [{ start, end, text, speaker: dominantSpeaker(turns, start, Math.max(start + 0.2, end)) }];
 }
+
+/* ------------------------------------------------------------------ */
+/* A time for every sentence                                           */
+/* ------------------------------------------------------------------ */
+
+/** Sentence boundaries: after . ! ? … when the next sentence starts with a capital, digit or quote. */
+const SENTENCE_BREAK = /[.!?…]["”')\]]*\s+(?=["“(]?[\p{Lu}\d])/gu;
+
+/**
+ * Whisper sometimes returns one long chunk with several sentences (more often when given a
+ * hint). Splits it into sentences and estimates when each one starts: in proportion to its
+ * length, then moved to the nearest moment the voice starts again after a pause (`onsets`,
+ * seconds, same clock as the segment) when one is within 1.2 s.
+ */
+export function splitSentences(segment: RawSegment, onsets: number[] = []): RawSegment[] {
+  const { start, end, text } = segment;
+  const duration = end - start;
+  if (!(duration >= 5)) return [segment];
+  const cuts = [0];
+  for (const m of text.matchAll(SENTENCE_BREAK)) cuts.push(m.index! + m[0].length);
+  // Merge very short pieces ("Sim." "Não.") into the previous sentence.
+  const pieces: { from: number; text: string }[] = [];
+  for (let i = 0; i < cuts.length; i++) {
+    const piece = text.slice(cuts[i], cuts[i + 1] ?? text.length);
+    const last = pieces.at(-1);
+    if (last && piece.trim().length < 12) last.text += piece;
+    else pieces.push({ from: cuts[i]!, text: piece });
+  }
+  if (pieces.length < 2) return [segment];
+
+  const starts = pieces.map((p, i) => {
+    if (i === 0) return start;
+    const guess = start + (p.from / text.length) * duration;
+    let best = guess;
+    let distance = 1.2;
+    for (const t of onsets) {
+      const d = Math.abs(t - guess);
+      if (d <= distance && t > start + 0.5 && t < end - 0.5) {
+        distance = d;
+        best = t;
+      }
+    }
+    return best;
+  });
+  // Keep times in order and inside the segment.
+  for (let i = 1; i < starts.length; i++) {
+    starts[i] = Math.min(end - 0.3, Math.max(starts[i]!, starts[i - 1]! + 0.5));
+  }
+  return pieces.map((p, i) => ({
+    start: starts[i]!,
+    end: i + 1 < pieces.length ? starts[i + 1]! : end,
+    text: p.text.trim(),
+  }));
+}

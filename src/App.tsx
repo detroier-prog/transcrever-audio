@@ -2,6 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { AtaPanel } from "@/components/AtaPanel";
+import { ContextPanel } from "@/components/ContextPanel";
+import type { AtaInfo } from "@/lib/ata";
+import { autoCorrect, buildHint, contextTerms, parseRules, type Correction } from "@/lib/autocorrect";
+import { loadHearing, participantNames, saveHearing } from "@/lib/hearing";
 import { compressSpeech } from "@/lib/audio-compress";
 import { buildTranscriptHtml } from "@/lib/export-transcript";
 import {
@@ -188,7 +192,8 @@ export default function App() {
   const [tab, setTab] = useState<Tab>("video");
   const [status, setStatus] = useState<Status>("idle");
   const [error, setError] = useState<string | null>(null);
-  const [transcript, setTranscript] = useState("");
+  /** Text exactly as the AI produced it (plus manual edits); the shown text may be auto-corrected. */
+  const [rawTranscript, setTranscript] = useState("");
   const [copied, setCopied] = useState(false);
   const [diarize, setDiarize] = useState(false);
   const [speakerCount, setSpeakerCount] = useState<string>(() =>
@@ -222,7 +227,50 @@ export default function App() {
     setVocabulary(v);
     saveSetting("transcrever.vocabulary", v);
   };
+
+  /* ----- Context of the hearing (before transcribing) and automatic corrections ----- */
+  const [hearing, setHearing] = useState<AtaInfo>(loadHearing);
+  useEffect(() => saveHearing(hearing), [hearing]);
+  const readText = (key: string) => {
+    try {
+      return localStorage.getItem(key) ?? "";
+    } catch {
+      return "";
+    }
+  };
+  const [contextNotes, setContextNotes] = useState(() => readText("transcrever.contextNotes"));
+  const chooseContextNotes = (v: string) => {
+    setContextNotes(v);
+    saveSetting("transcrever.contextNotes", v);
+  };
+  const [autoCorrectOn, setAutoCorrectOn] = useState(() => readText("transcrever.autoCorrect") === "1");
+  const chooseAutoCorrect = (v: boolean) => {
+    setAutoCorrectOn(v);
+    saveSetting("transcrever.autoCorrect", v ? "1" : "0");
+  };
+  const [correctionRules, setCorrectionRules] = useState(() => readText("transcrever.rules"));
+  const chooseRules = (v: string) => {
+    setCorrectionRules(v);
+    saveSetting("transcrever.rules", v);
+  };
+  /** Corrections the user undid. */
+  const [undoneCorrections, setUndoneCorrections] = useState<Set<string>>(() => new Set());
+  /** After a manual edit of the text, corrections are part of it and no longer re-applied. */
+  const [correctionsFrozen, setCorrectionsFrozen] = useState(false);
+  const participants = useMemo(() => participantNames(hearing), [hearing]);
   const [progress, setProgress] = useState<Progress | null>(null);
+
+  const terms = useMemo(() => contextTerms(participants, vocabulary), [participants, vocabulary]);
+  const rules = useMemo(() => parseRules(correctionRules), [correctionRules]);
+  const correction = useMemo((): { text: string; all: Correction[] } => {
+    if (!autoCorrectOn || correctionsFrozen || status === "transcribing" || !rawTranscript) {
+      return { text: rawTranscript, all: [] };
+    }
+    const full = autoCorrect(rawTranscript, terms, rules);
+    const text = undoneCorrections.size ? autoCorrect(rawTranscript, terms, rules, undoneCorrections).text : full.text;
+    return { text, all: full.corrections };
+  }, [autoCorrectOn, correctionsFrozen, status, rawTranscript, terms, rules, undoneCorrections]);
+  const transcript = correction.text;
 
   /* ----- Transcription engine settings ----- */
   const [model, setModel] = useState<ModelKey>(() =>
@@ -464,6 +512,8 @@ export default function App() {
       setTranscript("");
       setEditing(false);
       setAtaOpen(false);
+      setCorrectionsFrozen(false);
+      setUndoneCorrections(new Set());
       setDetectedLanguage(null);
       setPlaybackSources(items.map((s) => ({ blob: s.blob, label: s.label, offset: s.offset })));
       setRecording({ name: recordingName || items[0]!.name, duration: 0 });
@@ -474,6 +524,14 @@ export default function App() {
       let lang = language;
       let combined = "";
       let context = "";
+      // Who takes part and what it is about: helps the AI with names, terms and subject.
+      const hint = buildHint({
+        names: participants,
+        vocabulary,
+        subject: hearing.subject,
+        process: hearing.process,
+        notes: contextNotes,
+      });
 
       try {
         const turnsPerItem = diarize ? await findSpeakers(items, freshSpeakers) : items.map(() => undefined);
@@ -499,7 +557,7 @@ export default function App() {
               fp16: capabilities.fp16,
               language: lang,
               turns: turnsPerItem[i],
-              vocabulary,
+              vocabulary: hint,
               context,
             },
             {
@@ -548,7 +606,20 @@ export default function App() {
         setStatus("error");
       }
     },
-    [caps, diarize, findSpeakers, language, model, refreshCached, setPlaybackSources, vocabulary],
+    [
+      caps,
+      contextNotes,
+      diarize,
+      findSpeakers,
+      hearing.process,
+      hearing.subject,
+      language,
+      model,
+      participants,
+      refreshCached,
+      setPlaybackSources,
+      vocabulary,
+    ],
   );
 
   const cancelWork = useCallback(() => {
@@ -909,8 +980,20 @@ export default function App() {
           onLanguage={chooseLanguage}
           caps={caps}
           cached={cached}
+          disabled={busy}
+        />
+
+        <ContextPanel
+          info={hearing}
+          onInfo={setHearing}
+          notes={contextNotes}
+          onNotes={chooseContextNotes}
           vocabulary={vocabulary}
           onVocabulary={chooseVocabulary}
+          autoCorrect={autoCorrectOn}
+          onAutoCorrect={chooseAutoCorrect}
+          rules={correctionRules}
+          onRules={chooseRules}
           disabled={busy}
         />
 
@@ -1043,7 +1126,7 @@ export default function App() {
                     ))}
                   </div>
 
-                  <SpeakerToggle checked={diarize} onChange={setDiarize} count={speakerCount} onCount={chooseSpeakerCount} disabled={busy} />
+                  <SpeakerToggle checked={diarize} onChange={setDiarize} count={speakerCount} onCount={chooseSpeakerCount} participants={participants.length} disabled={busy} />
 
                   <Button onClick={transcribeAllParts} disabled={busy} className="w-full" size="lg">
                     {status === "transcribing"
@@ -1119,7 +1202,7 @@ export default function App() {
                 </div>
               )}
 
-              <SpeakerToggle checked={diarize} onChange={setDiarize} count={speakerCount} onCount={chooseSpeakerCount} disabled={busy} />
+              <SpeakerToggle checked={diarize} onChange={setDiarize} count={speakerCount} onCount={chooseSpeakerCount} participants={participants.length} disabled={busy} />
 
               <Button onClick={() => void transcribeUpload()} disabled={!file || busy} className="w-full" size="lg">
                 {status === "extracting"
@@ -1133,7 +1216,7 @@ export default function App() {
 
           {tab === "record" && (
             <div className="flex flex-col items-center space-y-6 py-6">
-              <SpeakerToggle checked={diarize} onChange={setDiarize} count={speakerCount} onCount={chooseSpeakerCount} disabled={busy} />
+              <SpeakerToggle checked={diarize} onChange={setDiarize} count={speakerCount} onCount={chooseSpeakerCount} participants={participants.length} disabled={busy} />
 
               <div className="relative flex size-28 items-center justify-center">
                 <button
@@ -1262,6 +1345,21 @@ export default function App() {
                 </div>
               )}
             </div>
+            {autoCorrectOn && status !== "transcribing" && rawTranscript && (
+              <CorrectionsPanel
+                all={correction.all}
+                undone={undoneCorrections}
+                frozen={correctionsFrozen}
+                onToggle={(key) =>
+                  setUndoneCorrections((prev) => {
+                    const next = new Set(prev);
+                    if (next.has(key)) next.delete(key);
+                    else next.add(key);
+                    return next;
+                  })
+                }
+              />
+            )}
             {status !== "transcribing" && speakersIn(transcript).length > 0 && (
               <SpeakerNamesPanel
                 speakers={speakersIn(transcript)}
@@ -1327,6 +1425,7 @@ export default function App() {
                       size="sm"
                       onClick={() => {
                         setTranscript(restoreSpeakerLabels(draft, speakerNames));
+                        if (autoCorrectOn) setCorrectionsFrozen(true);
                         setEditing(false);
                       }}
                     >
@@ -1375,6 +1474,8 @@ export default function App() {
             )}
             {status === "done" && transcript && ataOpen && (
               <AtaPanel
+                info={hearing}
+                onInfo={setHearing}
                 transcript={transcript}
                 names={speakerNames}
                 onName={(n, name) => setSpeakerNames((prev) => ({ ...prev, [n]: name }))}
@@ -1407,8 +1508,6 @@ function EngineSettings({
   onLanguage,
   caps,
   cached,
-  vocabulary,
-  onVocabulary,
   disabled,
 }: {
   model: ModelKey;
@@ -1417,8 +1516,6 @@ function EngineSettings({
   onLanguage: (code: string) => void;
   caps: Capabilities | null;
   cached: Record<ModelKey, boolean>;
-  vocabulary: string;
-  onVocabulary: (v: string) => void;
   disabled: boolean;
 }) {
   const device = caps?.webgpu ? "webgpu" : "wasm";
@@ -1485,23 +1582,6 @@ function EngineSettings({
           ? " Sua placa de vídeo aceita a qualidade Máxima, que erra menos (download maior)."
           : ""}
       </p>
-      <label className="block">
-        <span className="mb-1 block text-xs font-medium uppercase tracking-wide text-muted-foreground">
-          Nomes e termos do áudio (opcional)
-        </span>
-        <input
-          type="text"
-          value={vocabulary}
-          disabled={disabled}
-          maxLength={300}
-          onChange={(e) => onVocabulary(e.target.value)}
-          placeholder="Ex.: Ana Souza, Dr. Paulo Lima, licitação, CNPJ, Paulo de Faria"
-          className="h-10 w-full rounded-xl border border-border bg-card px-3 text-sm text-foreground placeholder:text-muted-foreground/70 disabled:opacity-50"
-        />
-        <span className="mt-1 block text-xs text-muted-foreground">
-          Ajuda a IA a escrever certo nomes próprios, siglas e palavras técnicas que aparecem no áudio.
-        </span>
-      </label>
     </section>
   );
 }
@@ -1642,12 +1722,15 @@ function SpeakerToggle({
   onChange,
   count,
   onCount,
+  participants = 0,
   disabled,
 }: {
   checked: boolean;
   onChange: (v: boolean) => void;
   count: string;
   onCount: (v: string) => void;
+  /** People listed in the context of the hearing. */
+  participants?: number;
   disabled?: boolean;
 }) {
   return (
@@ -1689,6 +1772,16 @@ function SpeakerToggle({
             ))}
           </select>
           <span className="basis-full">Se você souber, informar deixa a separação mais precisa.</span>
+          {count === "auto" && participants >= 2 && participants <= 6 && (
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => onCount(String(participants))}
+              className="basis-full text-left text-primary underline-offset-2 hover:underline"
+            >
+              Usar {participants} pessoas (participantes informados no contexto)
+            </button>
+          )}
         </label>
       )}
     </div>
@@ -1908,6 +2001,66 @@ function TranscriptText({
         );
       })}
     </div>
+  );
+}
+
+function CorrectionsPanel({
+  all,
+  undone,
+  frozen,
+  onToggle,
+}: {
+  all: Correction[];
+  undone: Set<string>;
+  frozen: boolean;
+  onToggle: (key: string) => void;
+}) {
+  const kinds: Record<Correction["kind"], string> = { nome: "nome", termo: "termo", regra: "sua regra" };
+  if (frozen) {
+    return (
+      <p className="mb-4 rounded-2xl border border-border bg-muted/40 p-4 text-xs text-muted-foreground">
+        As correções automáticas foram incorporadas ao texto quando você o corrigiu manualmente.
+      </p>
+    );
+  }
+  if (all.length === 0) {
+    return (
+      <p className="mb-4 rounded-2xl border border-border bg-muted/40 p-4 text-xs text-muted-foreground">
+        Correção automática ligada: nenhuma palavra precisou ser corrigida. Informe participantes e termos no
+        contexto da audiência para que ela tenha o que conferir.
+      </p>
+    );
+  }
+  const active = all.filter((c) => !undone.has(c.key)).reduce((n, c) => n + c.count, 0);
+  return (
+    <details className="mb-4 rounded-2xl border border-border bg-muted/40 p-4" open aria-label="Correções automáticas">
+      <summary className="cursor-pointer text-sm font-medium text-foreground">
+        {active} {active === 1 ? "palavra corrigida" : "palavras corrigidas"} automaticamente
+        <span className="ml-2 text-xs font-normal text-muted-foreground">confira e desfaça o que não estiver certo</span>
+      </summary>
+      <ul className="mt-3 space-y-1.5">
+        {all.map((c) => {
+          const off = undone.has(c.key);
+          return (
+            <li key={c.key} className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm">
+              <span className={off ? "text-foreground" : "text-muted-foreground line-through"}>{c.from}</span>
+              <span aria-hidden="true" className="text-muted-foreground">→</span>
+              <span className={off ? "text-muted-foreground line-through" : "font-medium text-foreground"}>{c.to}</span>
+              <span className="text-xs text-muted-foreground">
+                {c.count}× · {kinds[c.kind]}
+              </span>
+              <button
+                type="button"
+                onClick={() => onToggle(c.key)}
+                className="ml-auto text-xs text-primary underline-offset-2 hover:underline"
+              >
+                {off ? "Refazer" : "Desfazer"}
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </details>
   );
 }
 
