@@ -5,6 +5,9 @@
  *   closest real word ("depoimento") when one clearly fits the sentence;
  * - "contexto": a real word that does not make sense there ("a seção da Câmara") is replaced by
  *   a word that sounds the same and fits ("sessão") when the language model is clearly surer;
+ * - "incerta": a word the speech AI was unsure of ("encerra a oitiva") is replaced by another word
+ *   it considered for the same sound ("encerro") when that one is, sound and sense together,
+ *   clearly more likely;
  * - "verificar": a word that does not exist and has no safe replacement is only pointed out.
  *
  * Every change is reported with its time in the audio, for the user to check and undo. Times,
@@ -15,9 +18,13 @@
  */
 import { PROTECTED, WORD, fold } from "./autocorrect";
 import { confusableWith } from "./confusions";
+import type { Alternative } from "./segment-tools";
 import { PART_HEADER_RE, TIMESTAMP_GLOBAL_RE, stampToSeconds } from "./transcript-format";
 
-export type ReviewKind = "inexistente" | "contexto" | "verificar";
+export type ReviewKind = "inexistente" | "contexto" | "incerta" | "verificar";
+
+/** A word of the text the speech AI was unsure of, with the other words it considered. */
+export type ReviewDoubt = { line: number; start: number; end: number; word: string; logprob: number; alts: Alternative[] };
 
 export type ReviewItem = {
   /** Unique id (used to undo it). */
@@ -55,6 +62,13 @@ export interface ContextScorer {
 export const CONTEXT_MARGIN = 1.0;
 /** A word that does not exist only needs a replacement that fits better than it. */
 export const NONWORD_MARGIN = 0.5;
+/**
+ * A word the AI was unsure of is swapped for another it considered for that sound when sound and
+ * sense together make the other clearly more likely (log-probabilities of both added up), and the
+ * sentence alone also prefers it.
+ */
+export const DOUBT_MARGIN = 1.0;
+const DOUBT_SENSE_MARGIN = 0.5;
 
 /**
  * Very common words of the confusion list: checked last, so that a review stopped early has
@@ -77,7 +91,7 @@ function editDistance(a: string, b: string): number {
 }
 
 /** Suggestions must look like the word that was heard (no "recognização" → "criogenização"). */
-function closeEnough(word: string, candidate: string): boolean {
+export function closeEnough(word: string, candidate: string): boolean {
   const a = fold(word);
   const b = fold(candidate);
   return editDistance(a, b) <= (a.length <= 4 ? 1 : 2);
@@ -92,7 +106,9 @@ type Candidate = {
   end: number;
   word: string;
   options: string[];
-  kind: "inexistente" | "contexto";
+  /** How likely the sound makes the word and each option (only for words the AI was unsure of). */
+  sound?: number[];
+  kind: "inexistente" | "contexto" | "incerta";
   left: string;
   right: string;
   part: number;
@@ -100,26 +116,39 @@ type Candidate = {
 };
 
 /** The line with times, part headers and speaker labels blanked out (same length, positions kept). */
-function cleanLine(line: string): string {
+export function cleanLine(line: string): string {
   return line.replace(new RegExp(PROTECTED.source, "gm"), (m) => " ".repeat(m.length));
 }
 
-function snippetAround(clean: string, start: number, end: number): string {
+export function snippetAround(clean: string, start: number, end: number): string {
   const before = clean.slice(0, start).trim().split(/\s+/).slice(-5).join(" ");
   const after = clean.slice(end).trim().split(/\s+/).slice(0, 5).join(" ");
   return `${before ? "…" + before + " " : ""}«${clean.slice(start, end)}»${after ? " " + after + "…" : ""}`;
 }
 
-/** Finds the words to look at and what each could be replaced by. */
-export function findCandidates(text: string, checker: WordChecker, protectedTerms: string[]): {
-  candidates: Candidate[];
-  unknown: ReviewItem[];
-} {
+/** A word of the transcript that may be checked (not a time, label, number, acronym, name or term). */
+export type TextWord = {
+  line: number;
+  start: number;
+  end: number;
+  word: string;
+  /** Audio part and second (within the part) of the last time written before the word. */
+  part: number;
+  seconds: number | null;
+  /** The line with times and labels blanked out (same positions). */
+  clean: string;
+  /** Capitalized in the middle of a sentence: probably a name (only listed when asked). */
+  name: boolean;
+};
+
+/**
+ * The words of the transcript that may be checked, in order. Words capitalized in the middle of
+ * a sentence are probably names and are left out, unless `names` is set.
+ */
+export function reviewableWords(text: string, protectedTerms: string[], names = false): TextWord[] {
   const keep = new Set<string>();
   for (const term of protectedTerms) for (const w of term.split(/\s+/)) if (w) keep.add(fold(w));
-
-  const candidates: Candidate[] = [];
-  const unknown: ReviewItem[] = [];
+  const out: TextWord[] = [];
   let part = 0;
   text.split("\n").forEach((line, index) => {
     const header = line.trim().match(PART_HEADER_RE);
@@ -133,66 +162,101 @@ export function findCandidates(text: string, checker: WordChecker, protectedTerm
       at: m.index!,
       seconds: stampToSeconds(m[1]!, m[2]!, m[3]),
     }));
-
     for (const m of clean.matchAll(WORD)) {
       const word = m[0];
       const start = m.index!;
-      const end = start + word.length;
       if (/\d/.test(word) || word.length < 2) continue;
-      if (word.length >= 2 && word === word.toUpperCase()) continue; // acronym
+      if (word === word.toUpperCase()) continue; // acronym
       if (keep.has(fold(word))) continue; // a name or term from the context
       const before = clean.slice(0, start).trimEnd();
       const sentenceStart = !before || /[.!?…:]["”')\]]*$/.test(before);
-      if (!sentenceStart && word[0] !== word[0]!.toLowerCase()) continue; // proper noun
-
-      const lower = word.toLowerCase();
+      const name = !sentenceStart && word[0] !== word[0]!.toLowerCase();
+      if (name && !names) continue; // proper noun
       const seconds = [...stamps].reverse().find((s) => s.at < start)?.seconds ?? null;
-      const left = clean.slice(0, start).replace(/\s+/g, " ").trim().slice(-160);
-      const right = clean.slice(end).replace(/\s+/g, " ").trim().slice(0, 100);
+      out.push({ line: index, start, end: start + word.length, word, part, seconds, clean, name });
+    }
+  });
+  return out;
+}
 
-      if (!checker.isWord(word) && !checker.isWord(lower)) {
-        const options = [
-          ...new Set(
-            checker
-              .suggest(lower)
-              .filter((s) => !/\s/.test(s) && s.toLowerCase() !== lower && closeEnough(lower, s) && checker.isWord(s)),
-          ),
-        ].slice(0, 5);
-        if (options.length) {
-          candidates.push({ line: index, start, end, word, options, kind: "inexistente", left, right, part, seconds });
-        } else {
-          unknown.push({
-            key: `${index}:${start}:${word}`,
-            line: index,
-            start,
-            end,
-            from: word,
-            to: null,
-            kind: "verificar",
-            part,
-            seconds,
-            snippet: snippetAround(clean, start, end),
-          });
-        }
-        continue;
-      }
-      const group = confusableWith(lower);
-      if (group) {
-        candidates.push({
+/** Finds the words to look at and what each could be replaced by. */
+export function findCandidates(
+  text: string,
+  checker: WordChecker,
+  protectedTerms: string[],
+  doubts: ReviewDoubt[] = [],
+): {
+  candidates: Candidate[];
+  unknown: ReviewItem[];
+} {
+  const doubtAt = new Map(doubts.map((d) => [`${d.line}:${d.start}`, d]));
+  /** Whether the word before or after this one was also unclear (a misheard phrase, not a word). */
+  const lineWords = new Map<number, number[]>();
+  const nextToDoubt = (line: number, clean: string, start: number) => {
+    let starts = lineWords.get(line);
+    if (!starts) lineWords.set(line, (starts = [...clean.matchAll(WORD)].map((m) => m.index!)));
+    const k = starts.indexOf(start);
+    return [starts[k - 1], starts[k + 1]].some((s) => s !== undefined && doubtAt.has(`${line}:${s}`));
+  };
+  const candidates: Candidate[] = [];
+  const unknown: ReviewItem[] = [];
+  for (const { line: index, start, end, word, part, seconds, clean } of reviewableWords(text, protectedTerms)) {
+    const lower = word.toLowerCase();
+    const left = clean.slice(0, start).replace(/\s+/g, " ").trim().slice(-160);
+    const right = clean.slice(end).replace(/\s+/g, " ").trim().slice(0, 100);
+    const base = { line: index, start, end, word, left, right, part, seconds };
+    // Other words the speech AI considered for this sound (real words only).
+    const doubt = doubtAt.get(`${index}:${start}`);
+    // Only words of similar length: the AI also offers short words ("a", "do") that the sentence
+    // model tends to prefer, and a cluster of unclear words is a misheard phrase, not one word.
+    const similar = (a: string) =>
+      a.length >= Math.min(4, word.length) && Math.abs(a.length - word.length) <= Math.max(2, word.length * 0.4);
+    const heard =
+      doubt && doubt.word === word && !nextToDoubt(index, clean, start)
+        ? doubt.alts.filter((a) => a.word.toLowerCase() !== lower && similar(a.word) && checker.isWord(a.word))
+        : [];
+
+    if (!checker.isWord(word) && !checker.isWord(lower)) {
+      const options = [
+        ...new Set([
+          ...heard.map((a) => a.word.toLowerCase()),
+          ...checker
+            .suggest(lower)
+            .filter((s) => !/\s/.test(s) && s.toLowerCase() !== lower && closeEnough(lower, s) && checker.isWord(s)),
+        ]),
+      ].slice(0, 6);
+      if (options.length) {
+        candidates.push({ ...base, options, kind: "inexistente" });
+      } else {
+        unknown.push({
+          key: `${index}:${start}:${word}`,
           line: index,
           start,
           end,
-          word,
-          options: group.filter((g) => g !== lower),
-          kind: "contexto",
-          left,
-          right,
+          from: word,
+          to: null,
+          kind: "verificar",
           part,
           seconds,
+          snippet: snippetAround(clean, start, end),
         });
       }
+      continue;
     }
-  });
+    const group = confusableWith(lower)?.filter((g) => g !== lower) ?? [];
+    if (doubt && heard.length) {
+      // Words that sound the same as the one heard are as likely, by sound, as it.
+      const options = [...heard.map((a) => a.word.toLowerCase()), ...group.filter((g) => !heard.some((a) => a.word.toLowerCase() === g))];
+      const sound = [
+        doubt.logprob,
+        ...heard.map((a) => a.logprob),
+        ...options.slice(heard.length).map(() => doubt.logprob),
+      ];
+      candidates.push({ ...base, options, sound, kind: "incerta" });
+    } else if (group.length) {
+      candidates.push({ ...base, options: group, kind: "contexto" });
+    }
+  }
   return { candidates, unknown };
 }
 
@@ -206,17 +270,20 @@ export async function reviewText(
     checker,
     scorer,
     protectedTerms = [],
+    doubts = [],
     onProgress,
     stop,
   }: {
     checker: WordChecker;
     scorer: ContextScorer;
     protectedTerms?: string[];
+    /** Words the speech AI was unsure of, with the other words it considered. */
+    doubts?: ReviewDoubt[];
     onProgress?: (done: number, total: number) => void;
     stop?: () => boolean;
   },
 ): Promise<ReviewItem[]> {
-  const found = findCandidates(text, checker, protectedTerms);
+  const found = findCandidates(text, checker, protectedTerms, doubts);
   const unknown = found.unknown;
   const candidates = [...found.candidates].sort((a, b) => priority(a) - priority(b));
   const lines = text.split("\n");
@@ -230,13 +297,16 @@ export async function reviewText(
     const c = candidates[i]!;
     const options = c.options.map((o) => matchCase(c.word, o));
     const scores = await scorer.score(c.left, [c.word, ...options], c.right);
+    // Sense alone, or (for words the AI was unsure of) sense and sound together.
+    const total = c.sound ? scores.map((s, k) => s + c.sound![k]!) : scores;
     let best = 1;
-    for (let k = 2; k < scores.length; k++) if (scores[k]! > scores[best]!) best = k;
-    const gain = scores[best]! - scores[0]!;
-    const margin = c.kind === "inexistente" ? NONWORD_MARGIN : CONTEXT_MARGIN;
+    for (let k = 2; k < total.length; k++) if (total[k]! > total[best]!) best = k;
+    const gain = total[best]! - total[0]!;
+    const margin = c.kind === "inexistente" ? NONWORD_MARGIN : c.kind === "incerta" ? DOUBT_MARGIN : CONTEXT_MARGIN;
+    const sensible = !c.sound || scores[best]! - scores[0]! >= DOUBT_SENSE_MARGIN;
     const snippet = snippetAround(cleanLine(lines[c.line]!), c.start, c.end);
     const base = { line: c.line, start: c.start, end: c.end, from: c.word, part: c.part, seconds: c.seconds, snippet };
-    if (Number.isFinite(gain) && gain >= margin) {
+    if (Number.isFinite(gain) && gain >= margin && sensible) {
       items.push({ ...base, key: `${c.line}:${c.start}:${c.word}`, to: options[best - 1]!, kind: c.kind });
     } else if (c.kind === "inexistente") {
       items.push({ ...base, key: `${c.line}:${c.start}:${c.word}`, to: null, kind: "verificar" });

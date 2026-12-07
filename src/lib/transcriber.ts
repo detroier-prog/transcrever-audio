@@ -1,5 +1,5 @@
 import type { Segment } from "./transcript-format";
-import type { ReviewItem } from "./word-review";
+import type { ReviewDoubt, ReviewItem } from "./word-review";
 import {
   MODELS,
   modelDtypes,
@@ -229,9 +229,14 @@ class TranscriberClient {
    * Reviews the words of the transcript: words that do not exist or do not make sense in the
    * sentence. Returns the changes and the words to check (nothing is applied here).
    */
-  review(text: string, terms: string[], callbacks: TranscribeCallbacks = {}): Promise<ReviewItem[]> {
+  review(
+    text: string,
+    terms: string[],
+    doubts: ReviewDoubt[],
+    callbacks: TranscribeCallbacks = {},
+  ): Promise<ReviewItem[]> {
     const baseUrl = new URL(import.meta.env.BASE_URL, window.location.href).href;
-    return this.run({ type: "review", text, baseUrl, terms }, [], callbacks, (msg) =>
+    return this.run({ type: "review", text, baseUrl, terms, doubts }, [], callbacks, (msg) =>
       msg.type === "reviewed" ? { value: msg.items } : undefined,
     );
   }

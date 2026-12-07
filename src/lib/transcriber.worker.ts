@@ -28,11 +28,15 @@ import {
   sameSentence,
   sentenceLength,
   splitSentences,
+  doubtsInText,
+  wordsFromTokens,
   type RawSegment,
+  type TokenStep,
 } from "./segment-tools";
 import { MaskedScorer } from "./masked-scorer";
 import { clusterSpeakers } from "./speakers";
-import { reviewText, type WordChecker } from "./word-review";
+import { reviewText, type ReviewDoubt } from "./word-review";
+import { loadChecker } from "./spell-checker";
 import type { Segment } from "./transcript-format";
 import {
   MODELS,
@@ -484,6 +488,8 @@ const MAX_INITIAL_TIMESTAMP = 1.0;
 const TEMPERATURES = [0, 0.2, 0.4, 0.6];
 /** Below this average certainty, the text is probably wrong (OpenAI's threshold). */
 const LOGPROB_THRESHOLD = -1.0;
+/** Other pieces of text remembered at each step (to suggest other words for unclear ones). */
+const ALTERNATIVES = 6;
 
 /**
  * Whisper's timestamp rules, exactly as in OpenAI's reference implementation (the library's
@@ -493,6 +499,8 @@ const LOGPROB_THRESHOLD = -1.0;
 class TimestampRules extends LogitsProcessor {
   sumLogprob = 0;
   count = 0;
+  /** For each piece of text chosen: its certainty and the best other pieces at that point. */
+  readonly steps: TokenStep[] = [];
   private pending: { data: Float32Array; scale: number } | null = null;
 
   constructor(
@@ -516,11 +524,28 @@ class TimestampRules extends LogitsProcessor {
     if (!Number.isFinite(max)) return;
     let sum = 0;
     for (let i = 0; i < data.length; i++) sum += Math.exp((data[i]! - max) * scale);
-    const logprob = (data[token]! - max) * scale - Math.log(sum);
+    const norm = Math.log(sum);
+    const logprob = (data[token]! - max) * scale - norm;
     if (Number.isFinite(logprob)) {
       this.sumLogprob += logprob;
       this.count++;
     }
+    // The best other words/pieces the AI considered here (only text, not times or codes).
+    const alts: [number, number][] = [];
+    if (token < this.eos) {
+      const limit = Math.min(this.eos, data.length);
+      for (let i = 0; i < limit; i++) {
+        if (i === token) continue;
+        const v = data[i]!;
+        if (alts.length === ALTERNATIVES && v <= alts[ALTERNATIVES - 1]![1]) continue;
+        let k = alts.length < ALTERNATIVES ? alts.length : ALTERNATIVES - 1;
+        while (k > 0 && alts[k - 1]![1] < v) k--;
+        alts.splice(k, 0, [i, v]);
+        if (alts.length > ALTERNATIVES) alts.pop();
+      }
+      for (const a of alts) a[1] = (a[1] - max) * scale - norm;
+    }
+    this.steps.push({ logprob, alts: alts.filter((a) => Number.isFinite(a[1])) });
   }
 
   get avgLogprob() {
@@ -607,7 +632,7 @@ async function decodeChunk(
   temperature: number,
   streamer: unknown,
   quiet: [number, number][],
-): Promise<{ tokens: number[]; avgLogprob: number }> {
+): Promise<{ tokens: number[]; steps: TokenStep[]; avgLogprob: number }> {
   const tokenizer = model.tokenizer;
   const config = model.model.generation_config ?? {};
   const eos: number = Array.isArray(config.eos_token_id) ? config.eos_token_id[0] : config.eos_token_id;
@@ -640,7 +665,7 @@ async function decodeChunk(
   const generated: number[] = (output.sequences ?? output).tolist()[0].map(Number).slice(prefix.length);
   rules.settle(generated.at(-1));
   while (generated.length > 0 && generated.at(-1) === eos) generated.pop();
-  return { tokens: generated, avgLogprob: rules.avgLogprob };
+  return { tokens: generated, steps: rules.steps.slice(0, generated.length), avgLogprob: rules.avgLogprob };
 }
 
 /** How much text compresses (Whisper's own test for "stuck in a loop"). */
@@ -677,7 +702,7 @@ async function assess(
   return { score, broken };
 }
 
-type Heard = { tokens: number[]; good: boolean };
+type Heard = { tokens: number[]; steps: TokenStep[]; good: boolean };
 
 /**
  * Recognizes ≤ 30 s of audio. If the result looks wrong it listens again and keeps the best
@@ -701,7 +726,7 @@ async function hear(
   if (context) attempts.push({ context: "", temperature: 0 });
   for (const t of TEMPERATURES.slice(1)) attempts.push({ context: "", temperature: t });
 
-  let best: { tokens: number[]; score: number; logprob: number } | null = null;
+  let best: { tokens: number[]; steps: TokenStep[]; score: number; logprob: number } | null = null;
   for (let a = 0; a < attempts.length; a++) {
     const attempt = attempts[a]!;
     let partial = "";
@@ -718,19 +743,19 @@ async function hear(
       },
     });
     const prefix = promptTokens(model, language, vocabulary, attempt.context);
-    const { tokens, avgLogprob } = await decodeChunk(model, audio, prefix, attempt.temperature, streamer, quiet);
+    const { tokens, steps, avgLogprob } = await decodeChunk(model, audio, prefix, attempt.temperature, streamer, quiet);
     const text = parseTimestampedTokens(tokens, tokenizer.timestamp_begin, -1, decode, TIME_PRECISION)
       .map((s) => s.text)
       .join(" ");
     const { score, broken } = await assess(text, speechSeconds, avgLogprob);
     if (!best || score < best.score || (score === best.score && avgLogprob > best.logprob)) {
-      best = { tokens, score, logprob: avgLogprob };
+      best = { tokens, steps, score, logprob: avgLogprob };
     }
     if (score === 0) break;
     // Text that is only "unsure" is heard once more without the previous text, not with freer settings.
     if (!broken && attempts[a + 1]?.temperature !== 0) break;
   }
-  return { tokens: best!.tokens, good: best!.score === 0 };
+  return { tokens: best!.tokens, steps: best!.steps, good: best!.score === 0 };
 }
 
 /** Seconds of speech between two moments of the audio (by the voice detector; all if unknown). */
@@ -836,11 +861,16 @@ async function recognizeWindow(
     }
 
     const segments = parseTimestampedTokens(tokens, tb, -1, decode, TIME_PRECISION);
+    // How sure the AI was of each word, to point out the unclear ones.
+    const words = wordsFromTokens(tokens, heard.steps.slice(0, tokens.length), tb, decode);
+    let pointer = 0;
     const length = advance / SAMPLE_RATE;
     for (const s of segments) {
       const start = Math.min(length, Math.max(0, s.start));
       const stop = Number.isFinite(s.end) ? Math.min(length, Math.max(start, s.end)) : length;
-      out.push({ start: offset + start, end: offset + stop, text: s.text });
+      const { next } = doubtsInText(s.text, words, pointer);
+      out.push({ start: offset + start, end: offset + stop, text: s.text, words: words.slice(pointer, next) });
+      pointer = next;
     }
     hint = `${hint} ${segments.map((s) => s.text).join(" ")}`.trim().slice(-500);
     seek += advance;
@@ -895,16 +925,24 @@ async function transcribe(id: number, audio: Float32Array, options: TranscribeOp
         lastText = text;
         kept.push(text);
         // One time per sentence, even when Whisper returns a long chunk.
+        const pieces: Segment[] = [];
         for (const sentence of splitSentences({ start: seg.start, end: seg.end, text }, onsets)) {
           if (!turns) {
-            segments.push(sentence);
+            pieces.push(sentence);
             continue;
           }
           for (const piece of attributeSpeakers(sentence, turns)) {
             const speaker = piece.speaker ?? lastSpeaker ?? 1;
-            segments.push({ ...piece, speaker });
+            pieces.push({ ...piece, speaker });
             lastSpeaker = speaker;
           }
+        }
+        // The words the AI was unsure of, in the sentence where they ended up.
+        let pointer = 0;
+        for (const piece of pieces) {
+          const found = doubtsInText(piece.text, seg.words ?? [], pointer);
+          pointer = found.next;
+          segments.push(found.doubts.length ? { ...piece, doubts: found.doubts } : piece);
         }
       }
       // The end of what was just said becomes the hint for the next window (only if it looked right).
@@ -921,52 +959,11 @@ async function transcribe(id: number, audio: Float32Array, options: TranscribeOp
 /* Reviewing the words (after transcription)                           */
 /* ------------------------------------------------------------------ */
 
-let checker: WordChecker | null = null;
 let scorer: MaskedScorer | null = null;
 /** Set by a "stop-review" message: the review ends and returns what it has checked so far. */
 let reviewStopRequested = false;
 
-/**
- * Fetches a .gz text file. Some servers send it as is, others already unpacked (they mark .gz
- * files as "Content-Encoding: gzip" and the browser unpacks them): the first bytes tell which.
- */
-async function fetchGzipText(url: string): Promise<string> {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`Não foi possível carregar o dicionário ${url.split("/").pop()} (${res.status}).`);
-  const bytes = new Uint8Array(await res.arrayBuffer());
-  if (bytes[0] !== 0x1f || bytes[1] !== 0x8b) return new TextDecoder().decode(bytes);
-  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
-  return new Response(stream).text();
-}
-
-/** Portuguese spelling: common words from a list, everything else asked to Hunspell (VERO dictionary). */
-async function loadChecker(baseUrl: string): Promise<WordChecker> {
-  if (checker) return checker;
-  const [list, aff, dic, { loadModule }] = await Promise.all([
-    fetchGzipText(`${baseUrl}lexico/palavras-pt.tsv.gz`),
-    fetchGzipText(`${baseUrl}lexico/pt_BR.aff.gz`),
-    fetchGzipText(`${baseUrl}lexico/pt_BR.dic.gz`),
-    import("hunspell-asm"),
-  ]);
-  const known = new Set<string>();
-  for (const line of list.split("\n")) {
-    if (!line || line.startsWith("#")) continue;
-    known.add(line.slice(0, line.indexOf("\t")));
-  }
-  const factory = await loadModule();
-  const encoder = new TextEncoder();
-  const hunspell = factory.create(
-    factory.mountBuffer(encoder.encode(aff), "pt_BR.aff"),
-    factory.mountBuffer(encoder.encode(dic), "pt_BR.dic"),
-  );
-  checker = {
-    isWord: (word) => known.has(word.toLowerCase()) || hunspell.spell(word),
-    suggest: (word) => hunspell.suggest(word),
-  };
-  return checker;
-}
-
-async function review(id: number, text: string, baseUrl: string, terms: string[]) {
+async function review(id: number, text: string, baseUrl: string, terms: string[], doubts: ReviewDoubt[]) {
   reviewStopRequested = false;
   post({ type: "stage", id, stage: "reviewing" });
   // Free the speech model's memory: the language model needs room (the speech model reloads from cache).
@@ -984,6 +981,7 @@ async function review(id: number, text: string, baseUrl: string, terms: string[]
     checker: words,
     scorer: model,
     protectedTerms: terms,
+    doubts,
     onProgress: (done, total) => post({ type: "review-progress", id, done, total }),
     stop: () => reviewStopRequested,
   });
@@ -1002,7 +1000,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     } else if (msg.type === "diarize") {
       await diarize(msg.id, msg.audio);
     } else if (msg.type === "review") {
-      await review(msg.id, msg.text, msg.baseUrl, msg.terms);
+      await review(msg.id, msg.text, msg.baseUrl, msg.terms, msg.doubts);
     } else if (msg.type === "cluster") {
       const { labels, registry } = clusterSpeakers(msg.embeddings, msg.durations, {
         numSpeakers: msg.numSpeakers,

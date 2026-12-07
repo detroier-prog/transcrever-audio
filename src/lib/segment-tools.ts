@@ -3,7 +3,8 @@
  * No imports, so they run in the worker and can be unit-tested in Node.
  */
 
-export type RawSegment = { start: number; end: number; text: string };
+/** `words`: the recognized words of this text and how sure the AI was of each (when known). */
+export type RawSegment = { start: number; end: number; text: string; words?: WordInfo[] };
 export type SpeakerTurn = { start: number; end: number; speaker: number };
 export type AttributedSegment = RawSegment & { speaker?: number };
 
@@ -317,4 +318,144 @@ export function splitSentences(segment: RawSegment, onsets: number[] = []): RawS
     end: i + 1 < pieces.length ? starts[i + 1]! : end,
     text: p.text.trim(),
   }));
+}
+
+/* ------------------------------------------------------------------ */
+/* How sure the speech AI was of each word                             */
+/* ------------------------------------------------------------------ */
+
+/** What the AI scored at one step: the chosen piece's log-probability and the best alternatives. */
+export type TokenStep = { logprob: number; alts: [token: number, logprob: number][] };
+
+/** Another word the AI considered for the same sound, and its log-probability. */
+export type Alternative = { word: string; logprob: number };
+
+/**
+ * A recognized word: how sure the AI was of it (`prob`, 0–1, the certainty of its least certain
+ * piece), its total log-probability, and other words it considered for that sound.
+ */
+export type WordInfo = { word: string; prob: number; logprob: number; alts: Alternative[] };
+
+/**
+ * A word the AI was unsure of, as it appears in the final text (with the word before it, to find
+ * it). `at`: where it is in its text (0 = start, 1 = end), to estimate when it is said.
+ */
+export type Doubt = { word: string; before: string; prob: number; logprob: number; alts: Alternative[]; at: number };
+
+/** Below this certainty a word is shown in red, to be checked against the audio. */
+export const DOUBT_THRESHOLD = 0.4;
+
+const core = (s: string) => s.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
+
+/**
+ * Groups the AI's text pieces into words (a piece starting with a space starts a word) and gives
+ * each word its certainty. Alternatives come from the AI's other choices at each piece of the
+ * word: "mand|ato" with "ado" as second choice for the last piece gives "mandado".
+ */
+export function wordsFromTokens(
+  tokens: number[],
+  steps: (TokenStep | undefined)[],
+  timestampBegin: number,
+  decode: (ids: number[]) => string,
+): WordInfo[] {
+  const groups: number[][] = [];
+  let current: number[] = [];
+  const close = () => {
+    if (current.length) groups.push(current);
+    current = [];
+  };
+  const pieces = new Map<number, string>();
+  const piece = (t: number) => {
+    let p = pieces.get(t);
+    if (p === undefined) pieces.set(t, (p = decode([t])));
+    return p;
+  };
+  tokens.forEach((t, i) => {
+    if (t >= timestampBegin) return close();
+    if (piece(t).startsWith(" ")) close();
+    current.push(i);
+  });
+  close();
+
+  const words: WordInfo[] = [];
+  for (const group of groups) {
+    const ids = group.map((i) => tokens[i]!);
+    const word = core(decode(ids).trim());
+    if (!word) continue;
+    let prob = 1;
+    let logprob = 0;
+    for (const i of group) {
+      const step = steps[i];
+      if (!step || !Number.isFinite(step.logprob)) continue;
+      prob = Math.min(prob, Math.exp(step.logprob));
+      logprob += step.logprob;
+    }
+    const alts = new Map<string, number>();
+    const add = (ids: number[], total: number) => {
+      const alt = core(decode(ids).trim());
+      if (!alt || !/^\p{L}+$/u.test(alt) || alt.toLowerCase() === word.toLowerCase()) return;
+      if (total > (alts.get(alt) ?? -Infinity)) alts.set(alt, total);
+    };
+    let before = 0; // log-probability of the pieces before this one
+    group.forEach((i, k) => {
+      const step = steps[i];
+      if (!step || !Number.isFinite(step.logprob)) return;
+      for (const [token, lp] of step.alts) {
+        // Only the first piece of a word may start with a space (otherwise it is another word).
+        if (piece(token).startsWith(" ") !== (k === 0)) continue;
+        // The other piece in place of this one ("mand|ado"), or ending the word there ("palavra").
+        add([...ids.slice(0, k), token, ...ids.slice(k + 1)], logprob - step.logprob + lp);
+        if (k < ids.length - 1) add([...ids.slice(0, k), token], before + lp);
+      }
+      before += step.logprob;
+    });
+    words.push({
+      word,
+      prob,
+      logprob,
+      alts: [...alts]
+        .map(([w, lp]) => ({ word: w, logprob: lp }))
+        .filter((a) => a.logprob > logprob - 4) // at most ~50× less likely than the word heard
+        .sort((a, b) => b.logprob - a.logprob)
+        .slice(0, 5),
+    });
+  }
+  return words;
+}
+
+export const foldWord = (s: string) =>
+  s
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[̀-ͯ]/g, "");
+
+/**
+ * Finds, in a final piece of text, the words the AI was unsure of. `words` are all the words the
+ * AI produced, in order; `from` is where this piece starts in that list. The final text may have
+ * lost words (repetitions removed), so each word is looked for a few positions ahead.
+ * Returns the doubts and where the next piece starts.
+ */
+export function doubtsInText(
+  text: string,
+  words: WordInfo[],
+  from: number,
+  threshold = DOUBT_THRESHOLD,
+): { doubts: Doubt[]; next: number } {
+  const doubts: Doubt[] = [];
+  let pointer = from;
+  let before = "";
+  for (const m of text.matchAll(/[\p{L}\p{N}][\p{L}\p{N}'’]*(?:-[\p{L}\p{N}]+)*/gu)) {
+    const target = foldWord(m[0]);
+    for (let k = pointer; k < Math.min(words.length, pointer + 6); k++) {
+      if (foldWord(words[k]!.word) !== target) continue;
+      const w = words[k]!;
+      if (w.prob < threshold) {
+        doubts.push({ word: m[0], before, prob: w.prob, logprob: w.logprob, alts: w.alts, at: m.index! / Math.max(1, text.length) });
+      }
+      pointer = k + 1;
+      break;
+    }
+    before = m[0];
+  }
+  return { doubts, next: pointer };
 }

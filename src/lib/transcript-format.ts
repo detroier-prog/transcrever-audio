@@ -1,3 +1,4 @@
+import type { Doubt } from "./segment-tools";
 /** A piece of transcribed speech, with times in seconds from the start of its audio. */
 export type Segment = {
   start: number;
@@ -5,6 +6,8 @@ export type Segment = {
   text: string;
   /** 1-based speaker number, when speaker identification is on. */
   speaker?: number;
+  /** Words of this text the AI was unsure of (to be checked against the audio). */
+  doubts?: Doubt[];
 };
 
 /** "[mm:ss]" or, for audio longer than an hour, "[h:mm:ss]". */

@@ -73,7 +73,12 @@ palavras que não existem ou não fazem sentido na frase", depois da transcriç�
   usando o corretor ortográfico Hunspell com o dicionário VERO (o mesmo do LibreOffice);
 - **palavras que existem mas não fazem sentido ali**, entre pares que soam iguais ou quase
   (ex.: "a seção da Câmara" → "sessão", "mandato de busca" → "mandado", "concerto do carro" →
-  "conserto", "foi caçado pelo tribunal" → "cassado").
+  "conserto", "foi caçado pelo tribunal" → "cassado");
+- **palavras que a IA de transcrição não ouviu com clareza**: ela informa quais outras palavras
+  considerou para aquele som, e a IA de linguagem escolhe a que faz sentido na frase, somando a
+  certeza do som e a do sentido (ex.: "encerra a oitiva" → "encerro a oitiva"). Só troca por
+  palavras de tamanho parecido, e não mexe quando várias palavras seguidas saíram pouco claras —
+  nesse caso a IA ouviu mal uma frase inteira, e o trecho fica em vermelho para conferência.
 
 Uma IA de linguagem (XLM-RoBERTa, ≈ 280 MB na primeira vez, roda no navegador) avalia qual palavra
 cabe na frase e só troca quando tem segurança: num conjunto de teste com frases de audiência, acertou
@@ -84,6 +89,24 @@ original e a corrigida, com "Desfazer"; dá para baixar o relatório em .txt. A 
 sozinha ao fim da transcrição; o botão "Parar" mantém o que já foi conferido (palavras inexistentes e
 trocas menos comuns vêm primeiro). No processador leva cerca de 1 a 2 segundos por palavra
 suspeita.
+
+**Palavras em vermelho para conferir (sempre, sem precisar autorizar nada):** ao fim da
+transcrição, ficam em vermelho no texto:
+
+- palavras que **não existem no dicionário** (ex.: "Confidma", "Transpóvide"). Palavras com
+  inicial maiúscula no meio da frase costumam ser nomes e só são marcadas quando parecem uma
+  palavra comum mal ouvida ("a Senhora Confidma" → "confirma"); nomes informados no contexto
+  nunca são marcados;
+- palavras que a **IA não ouviu com clareza** (menos de 40% de certeza naquele som), com as outras
+  palavras que ela considerou.
+
+Clique numa palavra vermelha para ouvir o áudio a partir de pouco antes dela; passe o mouse para ver
+o motivo e as sugestões. O painel "palavras a conferir" lista todas com horário e trecho, e a lista
+pode ser baixada em .txt. Ao corrigir uma palavra, a marcação some. A transcrição interativa (HTML)
+também sai com as palavras em vermelho e clicáveis; a ata sai sem marcações. A conferência do
+dicionário baixa ≈ 2 MB na primeira vez e roda à parte, sem atrasar a transcrição. Nos testes com
+fala sintetizada difícil, a marcação apontou a maioria das palavras erradas; algumas palavras
+certas também ficam vermelhas quando o som está ruim — é só ouvir e seguir.
 
 **Horário de cada frase:** quando a IA devolve um trecho longo com várias frases, o app separa as
 frases e estima o início de cada uma pelo momento em que a voz recomeça depois de uma pausa — em
@@ -139,6 +162,9 @@ Formatos:
   sai repetido em loop, denso demais (texto inventado), vazio apesar de haver fala ou com certeza
   baixa, ele é refeito sem o contexto e, se ainda parecer errado, com configurações mais livres;
   o melhor resultado é usado.
+- **Certeza de cada palavra:** durante a transcrição, a IA registra o quanto teve certeza de cada
+  palavra e quais outras palavras considerou para aquele som. Isso alimenta as marcações em
+  vermelho e a revisão de palavras (que escolhe, pelo sentido da frase, entre as palavras ouvidas).
 - **Limpeza cuidadosa:** remove frases típicas de "alucinação" (créditos de legenda), repetições em
   loop e ecos da dica, sem apagar repetições reais de quem fala ("não, não, não"; uma pergunta
   repetida pela testemunha; "Sim." dito por duas pessoas seguidas).
@@ -191,7 +217,9 @@ mais ou menos o tempo do próprio áudio na qualidade Equilibrada. No celular fu
 - `src/lib/segment-tools.ts` — lê a saída da IA, limpa erros comuns e divide frases entre falantes.
 - `src/lib/autocorrect.ts` — correção de nomes e termos do contexto e regras do usuário.
 - `src/lib/word-review.ts`, `src/lib/masked-scorer.ts`, `src/lib/confusions.ts` — revisão de palavras
-  inexistentes ou fora de contexto.
+  inexistentes, fora de contexto ou pouco claras no áudio.
+- `src/lib/marks.ts`, `src/lib/spell.worker.ts`, `src/lib/spell-checker.ts` — palavras em vermelho
+  para conferir (dicionário e certeza da IA).
 - `scripts/gerar-lexico.py` — gera o léxico em `public/lexico/` (veja os créditos abaixo).
 - `src/lib/transcript-format.ts` — organiza o texto em parágrafos com `[mm:ss]` e `Falante N:`.
 - `src/lib/export-transcript.ts` — gera a transcrição interativa (um único arquivo HTML com o áudio dentro).

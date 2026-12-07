@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { AtaPanel } from "@/components/AtaPanel";
@@ -6,6 +6,8 @@ import { ContextPanel } from "@/components/ContextPanel";
 import type { AtaInfo } from "@/lib/ata";
 import { autoCorrect, buildHint, contextTerms, parseRules, type Correction } from "@/lib/autocorrect";
 import { applyReview, type ReviewItem } from "@/lib/word-review";
+import { buildMarks, doubtsForReview, wordsToCheck, type Mark, type PlacedDoubt } from "@/lib/marks";
+import { checkWords, type SpellResult } from "@/lib/spell";
 import { loadHearing, participantNames, saveHearing } from "@/lib/hearing";
 import { compressSpeech } from "@/lib/audio-compress";
 import { buildTranscriptHtml } from "@/lib/export-transcript";
@@ -264,6 +266,19 @@ export default function App() {
   const [reviewUndone, setReviewUndone] = useState<Set<string>>(() => new Set());
   const [reviewState, setReviewState] = useState({ running: false, done: 0, total: 0, loaded: 0, bytes: 0, error: "" });
   const autoReviewPending = useRef(false);
+  /** Words the speech AI was unsure of (with the part and second of their sentence). */
+  const [doubts, setDoubts] = useState<PlacedDoubt[]>([]);
+  /** Dictionary answers for the words of the text (to show the ones that do not exist). */
+  const [spell, setSpell] = useState<{ results: Map<string, SpellResult>; checking: boolean; error: string }>(() => ({
+    results: new Map(),
+    checking: false,
+    error: "",
+  }));
+  const [marksOn, setMarksOn] = useState(() => readText("transcrever.marks") !== "0");
+  const chooseMarks = (v: boolean) => {
+    setMarksOn(v);
+    saveSetting("transcrever.marks", v ? "1" : "0");
+  };
   /** Corrections the user undid. */
   const [undoneCorrections, setUndoneCorrections] = useState<Set<string>>(() => new Set());
   /** After a manual edit of the text, corrections are part of it and no longer re-applied. */
@@ -272,6 +287,17 @@ export default function App() {
   const [progress, setProgress] = useState<Progress | null>(null);
 
   const terms = useMemo(() => contextTerms(participants, vocabulary), [participants, vocabulary]);
+  /** Names and terms the user typed: never changed nor marked. */
+  const keepTerms = useMemo(
+    () => [
+      ...participants,
+      ...vocabulary
+        .split(/[,;\n]/)
+        .map((t) => t.trim())
+        .filter(Boolean),
+    ],
+    [participants, vocabulary],
+  );
   const rules = useMemo(() => parseRules(correctionRules), [correctionRules]);
   const correction = useMemo((): { text: string; all: Correction[] } => {
     if (!autoCorrectOn || correctionsFrozen || status === "transcribing" || !rawTranscript) {
@@ -346,6 +372,29 @@ export default function App() {
 
   const shownTranscript = useMemo(() => applySpeakerNames(transcript, speakerNames), [transcript, speakerNames]);
 
+  /* ----- Words to check (in red): words that do not exist and words the AI was unsure of ----- */
+  const transcribing = status === "transcribing";
+  useEffect(() => {
+    if (transcribing || !transcript.trim()) return;
+    let current = true;
+    const timer = setTimeout(() => {
+      setSpell((s) => ({ ...s, checking: true, error: "" }));
+      checkWords(wordsToCheck(transcript, doubts, keepTerms))
+        .then((results) => current && setSpell({ results, checking: false, error: "" }))
+        .catch((e: unknown) => {
+          if (current) setSpell((s) => ({ ...s, checking: false, error: e instanceof Error ? e.message : String(e) }));
+        });
+    }, 400);
+    return () => {
+      current = false;
+      clearTimeout(timer);
+    };
+  }, [transcribing, transcript, doubts, keepTerms]);
+  const marks = useMemo(
+    () => (transcribing || !transcript ? [] : buildMarks(transcript, doubts, spell.results, keepTerms)),
+    [transcribing, transcript, doubts, spell.results, keepTerms],
+  );
+
   /** Name and length of the recording that was transcribed (used in the minutes). */
   const [recording, setRecording] = useState({ name: "", duration: 0 });
   const [ataOpen, setAtaOpen] = useState(false);
@@ -358,10 +407,21 @@ export default function App() {
       // Opus is ~10× smaller than WAV, so long recordings still fit in one file.
       const parts = [];
       for (const s of sourcesRef.current) parts.push({ label: s.label, blob: await compressSpeech(s.blob) });
+      // The words to check, moved to the text with the speakers' names.
+      const plain = transcript.split("\n");
+      const named = shownTranscript.split("\n");
+      const exportMarks = (marksOn ? marks : []).flatMap((m) => {
+        const shift = (named[m.line]?.length ?? 0) - (plain[m.line]?.length ?? 0);
+        const start = m.start + shift;
+        const end = m.end + shift;
+        if (named[m.line]?.slice(start, end) !== m.word) return [];
+        return [{ line: m.line, start, end, part: m.part, seconds: m.seconds, title: markTitle(m) }];
+      });
       const html = await buildTranscriptHtml({
         title: `Transcrição ${date}`,
         transcript: shownTranscript,
         parts,
+        marks: exportMarks,
       });
       downloadBlob(new Blob([html], { type: "text/html;charset=utf-8" }), `transcricao-${date}.html`);
     } finally {
@@ -533,6 +593,7 @@ export default function App() {
       setReviewUndone(new Set());
       setReviewState({ running: false, done: 0, total: 0, loaded: 0, bytes: 0, error: "" });
       autoReviewPending.current = false;
+      setDoubts([]);
       setDetectedLanguage(null);
       setPlaybackSources(items.map((s) => ({ blob: s.blob, label: s.label, offset: s.offset })));
       setRecording({ name: recordingName || items[0]!.name, duration: 0 });
@@ -600,6 +661,11 @@ export default function App() {
           // Keep the language found in the first part for the next ones, and continue the text.
           if (lang === "auto") lang = used;
           context = nextContext;
+          const part = items.length > 1 ? i : 0;
+          const found = segments.flatMap((s) =>
+            (s.doubts ?? []).map((d) => ({ ...d, part, seconds: s.start, end: s.end })),
+          );
+          if (found.length) setDoubts((prev) => [...prev, ...found]);
           combined = `${prefix}${header}${segmentsToText(segments, diarize)}`;
           setTranscript(combined);
         }
@@ -648,14 +714,7 @@ export default function App() {
     if (!text.trim()) return;
     setReviewState({ running: true, done: 0, total: 0, loaded: 0, bytes: 0, error: "" });
     try {
-      const keep = [
-        ...participants,
-        ...vocabulary
-          .split(/[,;\n]/)
-          .map((t) => t.trim())
-          .filter(Boolean),
-      ];
-      const items = await transcriber.review(text, keep, {
+      const items = await transcriber.review(text, keepTerms, doubtsForReview(text, doubts), {
         onDownload: (loaded, bytes) => setReviewState((s) => ({ ...s, loaded, bytes })),
         onProgress: (done, total) => setReviewState((s) => ({ ...s, done, total })),
       });
@@ -666,7 +725,7 @@ export default function App() {
       const message = e instanceof TranscriptionCancelled ? "" : e instanceof Error ? e.message : "Erro na revisão.";
       setReviewState((s) => ({ ...s, running: false, error: message }));
     }
-  }, [correction.text, participants, vocabulary]);
+  }, [correction.text, keepTerms, doubts]);
 
   useEffect(() => {
     if (!autoReviewPending.current || status !== "done") return;
@@ -1442,6 +1501,24 @@ export default function App() {
                 }
               />
             )}
+            {status !== "transcribing" && transcript.trim() && (
+              <MarksPanel
+                marks={marks}
+                on={marksOn}
+                onToggle={chooseMarks}
+                checking={spell.checking}
+                error={spell.error}
+                multipart={sources.length > 1}
+                clickable={sources.length > 0}
+                onListen={(m) => m.seconds !== null && seekTo(m.part, m.seconds)}
+                onReport={() =>
+                  downloadBlob(
+                    new Blob([marksReport(recording.name, marks, sources.length > 1)], { type: "text/plain;charset=utf-8" }),
+                    `palavras-a-conferir-${new Date().toISOString().slice(0, 10)}.txt`,
+                  )
+                }
+              />
+            )}
             {status !== "transcribing" && speakersIn(transcript).length > 0 && (
               <SpeakerNamesPanel
                 speakers={speakersIn(transcript)}
@@ -1519,6 +1596,7 @@ export default function App() {
               <div className="text-[15px] leading-relaxed text-foreground">
                 <TranscriptText
                   transcript={transcript}
+                  marks={marksOn ? marks : []}
                   clickable={sources.length > 0}
                   onSeek={seekTo}
                   names={speakerNames}
@@ -1944,12 +2022,21 @@ function CheckIcon({ className }: { className?: string }) {
 
 const speakerColor = (n: number) => `var(--sp${((n - 1) % 6) + 1})`;
 
+function markTitle(m: Mark) {
+  const options = m.options.length ? ` Pode ser: ${m.options.join(", ")}.` : "";
+  const sure = m.prob !== null ? ` A IA teve ${Math.round(m.prob * 100)}% de certeza.` : "";
+  return m.kind === "inexistente"
+    ? `Palavra não encontrada no dicionário.${options}${sure} Confira no áudio.`
+    : `A IA não ouviu esta palavra com clareza.${sure}${options} Confira no áudio.`;
+}
+
 function TranscriptText({
   transcript,
   clickable,
   onSeek,
   names,
   onChangeSpeaker,
+  marks = [],
 }: {
   transcript: string;
   clickable: boolean;
@@ -1957,9 +2044,46 @@ function TranscriptText({
   names: Record<number, string>;
   /** When set, clicking a speaker name lets the user give that paragraph to someone else. */
   onChangeSpeaker?: (lineIndex: number, speaker: number) => void;
+  /** Words to check, shown in red (clicking one plays its sentence). */
+  marks?: Mark[];
 }) {
   const [menuLine, setMenuLine] = useState<number | null>(null);
   const lines = transcript.split("\n");
+  const marksByLine = new Map<number, Mark[]>();
+  for (const m of marks) marksByLine.set(m.line, [...(marksByLine.get(m.line) ?? []), m]);
+  /** A piece of line `li` (starting at column `from`) with its words to check in red. */
+  const withMarks = (li: number, text: string, from: number): ReactNode => {
+    const list = marksByLine.get(li)?.filter((m) => m.start >= from && m.end <= from + text.length);
+    if (!list?.length) return text;
+    const out: ReactNode[] = [];
+    let at = 0;
+    for (const m of list) {
+      out.push(text.slice(at, m.start - from));
+      const word = text.slice(m.start - from, m.end - from);
+      const className =
+        "rounded-sm font-medium text-destructive underline decoration-destructive/60 decoration-wavy decoration-1 underline-offset-[3px]";
+      out.push(
+        clickable && m.seconds !== null ? (
+          <button
+            key={`m${m.start}`}
+            type="button"
+            onClick={() => onSeek(m.part, m.seconds!)}
+            title={`${markTitle(m)} Clique para ouvir.`}
+            className={`${className} hover:bg-destructive/10`}
+          >
+            {word}
+          </button>
+        ) : (
+          <span key={`m${m.start}`} title={markTitle(m)} className={className}>
+            {word}
+          </span>
+        ),
+      );
+      at = m.end - from;
+    }
+    out.push(text.slice(at));
+    return out;
+  };
   const speakers = speakersIn(transcript);
   const newSpeaker = (speakers.at(-1) ?? 0) + 1;
   let partIndex = 0;
@@ -1982,6 +2106,7 @@ function TranscriptText({
           const seconds = stampToSeconds(match[1]!, match[2]!, match[3]);
           const before = line.slice(0, match.index);
           let after = line.slice(match.index + match[0].length);
+          let afterAt = match.index + match[0].length;
           const thisPart = partIndex;
 
           let who: ReactNode = null;
@@ -1989,6 +2114,7 @@ function TranscriptText({
           if (sp) {
             const n = Number(sp[2]);
             after = after.slice(sp[0].length);
+            afterAt += sp[0].length;
             const label = speakerLabel(n, names);
             who =
               menuLine === li && onChangeSpeaker ? (
@@ -2031,7 +2157,7 @@ function TranscriptText({
           const inline: ReactNode[] = [];
           let last = 0;
           for (const m of after.matchAll(TIMESTAMP_GLOBAL_RE)) {
-            inline.push(after.slice(last, m.index));
+            inline.push(<Fragment key={`s${last}`}>{withMarks(li, after.slice(last, m.index), afterAt + last)}</Fragment>);
             const at = stampToSeconds(m[1]!, m[2]!, m[3]);
             inline.push(
               clickable ? (
@@ -2052,7 +2178,7 @@ function TranscriptText({
             );
             last = m.index! + m[0].length;
           }
-          inline.push(after.slice(last));
+          inline.push(<Fragment key={`s${last}`}>{withMarks(li, after.slice(last), afterAt + last)}</Fragment>);
 
           return (
             <p key={li} className="whitespace-pre-wrap">
@@ -2078,7 +2204,7 @@ function TranscriptText({
         if (!line.trim()) return <div key={li} className="h-2" />;
         return (
           <p key={li} className="whitespace-pre-wrap">
-            {line}
+            {withMarks(li, line, 0)}
           </p>
         );
       })}
@@ -2146,9 +2272,131 @@ function CorrectionsPanel({
   );
 }
 
+function markStamp(m: Mark, multipart: boolean) {
+  const time = m.seconds === null ? "" : formatStamp(m.seconds);
+  return multipart ? `Parte ${m.part + 1} ${time}`.trim() : time;
+}
+
+const MARK_KIND: Record<Mark["kind"], string> = {
+  inexistente: "não existe no dicionário",
+  incerta: "pouco clara no áudio",
+};
+
+/** Plain-text list of the words to check, with the time of each in the audio. */
+function marksReport(file: string, marks: Mark[], multipart: boolean): string {
+  const lines = [`Palavras a conferir — ${new Date().toLocaleString("pt-BR")}`];
+  if (file) lines.push(`Gravação: ${file}`);
+  lines.push(
+    "",
+    "Palavras que não existem no dicionário ou que a IA não ouviu com clareza. Ouça cada trecho e corrija se preciso.",
+    "",
+  );
+  if (!marks.length) lines.push("(nenhuma)");
+  for (const m of marks) {
+    const sure = m.prob !== null ? `, ${Math.round(m.prob * 100)}% de certeza` : "";
+    const options = m.options.length ? ` — pode ser: ${m.options.join(", ")}` : "";
+    lines.push(`${markStamp(m, multipart) || "—"} «${m.word}» (${MARK_KIND[m.kind]}${sure})${options} — ${m.snippet}`);
+  }
+  return lines.join("\n") + "\n";
+}
+
+function MarksPanel({
+  marks,
+  on,
+  onToggle,
+  checking,
+  error,
+  multipart,
+  clickable,
+  onListen,
+  onReport,
+}: {
+  marks: Mark[];
+  on: boolean;
+  onToggle: (on: boolean) => void;
+  checking: boolean;
+  error: string;
+  multipart: boolean;
+  clickable: boolean;
+  onListen: (m: Mark) => void;
+  onReport: () => void;
+}) {
+  const missing = marks.filter((m) => m.kind === "inexistente").length;
+  const unclear = marks.length - missing;
+  const box = "mb-4 space-y-3 rounded-2xl border border-border bg-muted/40 p-4";
+  const toggle = (
+    <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+      <input type="checkbox" checked={on} onChange={(e) => onToggle(e.target.checked)} className="h-4 w-4 accent-primary" />
+      Destacar em vermelho no texto
+    </label>
+  );
+  if (!marks.length) {
+    return (
+      <section className={box} aria-label="Palavras a conferir" aria-live="polite">
+        <p className="text-sm text-foreground">
+          {checking
+            ? "Conferindo as palavras da transcrição…"
+            : error
+              ? `Não foi possível conferir as palavras no dicionário: ${error}`
+              : "Nenhuma palavra duvidosa: todas existem no dicionário e a IA as ouviu com clareza."}
+        </p>
+      </section>
+    );
+  }
+  return (
+    <details className={box} aria-label="Palavras a conferir">
+      <summary className="cursor-pointer text-sm font-medium text-foreground">
+        <span className="text-destructive">{marks.length}</span> {marks.length === 1 ? "palavra" : "palavras"} a conferir
+        <span className="ml-2 text-xs font-normal text-muted-foreground">
+          {[
+            missing ? `${missing} fora do dicionário` : "",
+            unclear ? `${unclear} ${unclear === 1 ? "pouco clara" : "pouco claras"} no áudio` : "",
+          ]
+            .filter(Boolean)
+            .join(" · ")}
+          {checking ? " · conferindo…" : ""}
+        </span>
+      </summary>
+      <p className="text-xs text-muted-foreground">
+        As palavras em <span className="font-medium text-destructive underline decoration-wavy">vermelho</span> não
+        existem no dicionário ou não foram ouvidas com clareza pela IA.{" "}
+        {clickable ? "Clique numa delas para ouvir o trecho e corrija se preciso." : "Confira-as no áudio."} Ao
+        corrigir uma palavra, a marcação some.
+      </p>
+      {toggle}
+      <ul className="max-h-80 space-y-2 overflow-y-auto pr-1">
+        {marks.map((m) => (
+          <li key={`${m.line}:${m.start}`} className="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-sm">
+            <button
+              type="button"
+              onClick={() => onListen(m)}
+              disabled={!clickable || m.seconds === null}
+              title="Ouvir este trecho"
+              className="shrink-0 rounded-md bg-primary/10 px-1.5 py-0.5 font-mono text-[0.75em] text-primary hover:bg-primary/20 disabled:opacity-40"
+            >
+              {markStamp(m, multipart) || "—"}
+            </button>
+            <span className="font-medium text-destructive">{m.word}</span>
+            <span className="text-xs text-muted-foreground">
+              {MARK_KIND[m.kind]}
+              {m.prob !== null ? ` · ${Math.round(m.prob * 100)}% de certeza` : ""}
+              {m.options.length ? ` · pode ser: ${m.options.join(", ")}` : ""}
+            </span>
+            <span className="basis-full text-xs text-muted-foreground">{m.snippet}</span>
+          </li>
+        ))}
+      </ul>
+      <button type="button" onClick={onReport} className="text-xs text-primary underline-offset-2 hover:underline">
+        Baixar lista de palavras a conferir (.txt)
+      </button>
+    </details>
+  );
+}
+
 const REVIEW_KIND: Record<ReviewItem["kind"], string> = {
   inexistente: "palavra inexistente",
   contexto: "fora de contexto",
+  incerta: "pouco clara no áudio",
   verificar: "não reconhecida — confira",
 };
 
@@ -2173,7 +2421,7 @@ function correctionReport(
   for (const c of corrections) {
     lines.push(`  ${undoneCorrections.has(c.key) ? "[DESFEITA] " : ""}"${c.from}" → "${c.to}" — ${c.count}× (${c.kind})`);
   }
-  lines.push("", "Revisão de palavras (inexistentes ou fora de contexto):");
+  lines.push("", "Revisão de palavras (inexistentes, fora de contexto ou pouco claras no áudio):");
   if (!review?.items.length) lines.push("  (nenhuma)");
   for (const item of review?.items ?? []) {
     const what = item.to ? `"${item.from}" → "${item.to}"` : `"${item.from}"`;

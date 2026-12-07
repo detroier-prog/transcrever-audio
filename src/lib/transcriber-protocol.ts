@@ -1,6 +1,6 @@
 import type { SpeakerProfile } from "./speakers";
 import type { Segment } from "./transcript-format";
-import type { ReviewItem } from "./word-review";
+import type { ReviewDoubt, ReviewItem } from "./word-review";
 
 export type { SpeakerProfile };
 
@@ -118,6 +118,8 @@ export type WorkerRequest =
       baseUrl: string;
       /** Names and terms of the context: never changed. */
       terms: string[];
+      /** Words the speech AI was unsure of, with the other words it considered. */
+      doubts: ReviewDoubt[];
     };
 
 export type WorkerEvent =

@@ -154,9 +154,11 @@ export function ContextPanel({
                 </span>
                 <span className="block text-xs text-muted-foreground">
                   Ex.: “depoimeto” → “depoimento”, “a seção da Câmara” → “a sessão da Câmara”, “mandato de busca” →
-                  “mandado de busca”. Uma IA de linguagem confere cada caso pelo sentido da frase e só troca quando tem
-                  segurança; o que não dá para corrigir com segurança fica apontado. Tudo vai para o relatório, com o
-                  horário, para conferência. Baixa ≈ 280 MB na primeira vez e roda depois da transcrição.
+                  “mandado de busca”. Nas palavras que a IA não ouviu com clareza, ela compara as outras palavras que
+                  ouviu naquele som (“encerra a oitiva” → “encerro a oitiva”). Uma IA de linguagem confere cada caso
+                  pelo sentido da frase e só troca quando tem segurança; o que não dá para corrigir com segurança fica
+                  em vermelho. Tudo vai para o relatório, com o horário, para conferência. Baixa ≈ 280 MB na primeira
+                  vez e roda depois da transcrição.
                 </span>
               </span>
             </label>
