@@ -317,6 +317,8 @@ export default function App() {
   const [model, setModel] = useState<ModelKey>(() =>
     readSetting<ModelKey>("transcrever.model", ["base", "small", "turbo"], "small"),
   );
+  /** Model of the transcription on screen (the choice may change afterwards). */
+  const [usedModel, setUsedModel] = useState<ModelKey | null>(null);
   const [language, setLanguage] = useState<string>(() =>
     readSetting("transcrever.language", LANGUAGES.map((l) => l.code), "pt"),
   );
@@ -597,6 +599,7 @@ export default function App() {
       setDetectedLanguage(null);
       setPlaybackSources(items.map((s) => ({ blob: s.blob, label: s.label, offset: s.offset })));
       setRecording({ name: recordingName || items[0]!.name, duration: 0 });
+      setUsedModel(model);
       setStatus("transcribing");
 
       const capabilities = caps ?? (await detectCapabilities());
@@ -1062,6 +1065,16 @@ export default function App() {
     .replace(/— Parte \d+ —/g, "")
     .split(/\s+/)
     .filter(Boolean).length;
+  // Many unclear words: the recording is hard for the model used (tests: ~1 in 4 words with
+  // "Equilibrada" on spontaneous speech, far fewer mistakes with "Máxima").
+  const marksAdvice =
+    wordCount >= 60 && marks.length > 0.15 * wordCount
+      ? usedModel !== "turbo" && caps?.webgpu && caps.fp16
+        ? `Muitas palavras ficaram pouco claras: este áudio é difícil para a qualidade “${MODELS[usedModel ?? model].label}”. Transcreva de novo com a qualidade “Máxima”, que erra bem menos em falas espontâneas, sotaques e gravações ruins.`
+        : usedModel !== "turbo"
+          ? `Muitas palavras ficaram pouco claras: este áudio é difícil para a qualidade “${MODELS[usedModel ?? model].label}”. Num computador com placa de vídeo compatível, a qualidade “Máxima” erra bem menos.`
+          : "Muitas palavras ficaram pouco claras: o áudio é difícil (baixo, com ruído ou falas ao mesmo tempo). Confira o texto com atenção."
+      : "";
 
   return (
     <div className="paper-grain min-h-screen w-full">
@@ -1510,6 +1523,7 @@ export default function App() {
                 error={spell.error}
                 multipart={sources.length > 1}
                 clickable={sources.length > 0}
+                advice={marksAdvice}
                 onListen={(m) => m.seconds !== null && seekTo(m.part, m.seconds)}
                 onReport={() =>
                   downloadBlob(
@@ -2310,6 +2324,7 @@ function MarksPanel({
   clickable,
   onListen,
   onReport,
+  advice,
 }: {
   marks: Mark[];
   on: boolean;
@@ -2320,6 +2335,8 @@ function MarksPanel({
   clickable: boolean;
   onListen: (m: Mark) => void;
   onReport: () => void;
+  /** Shown when there are too many marks (e.g. to suggest a better model). */
+  advice: string;
 }) {
   const missing = marks.filter((m) => m.kind === "inexistente").length;
   const unclear = marks.length - missing;
@@ -2356,6 +2373,7 @@ function MarksPanel({
             .join(" · ")}
           {checking ? " · conferindo…" : ""}
         </span>
+        {advice && <span className="mt-2 block text-xs font-normal leading-relaxed text-foreground">{advice}</span>}
       </summary>
       <p className="text-xs text-muted-foreground">
         As palavras em <span className="font-medium text-destructive underline decoration-wavy">vermelho</span> não

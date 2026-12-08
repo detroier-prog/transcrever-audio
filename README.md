@@ -55,7 +55,9 @@ Antes de transcrever, abra **"Contexto da audiência (opcional)"** e informe:
 - **Outros nomes e termos** (siglas, empresas, lugares, palavras técnicas).
 
 Esse contexto é passado à IA como dica: ela passa a escrever certo os nomes e os termos e a
-pontuar melhor. Os mesmos dados já preenchem a ata (comissão, presentes, finalidade) e sugerem o
+pontuar melhor. Em reuniões técnicas vale listar os termos da área: numa reunião de instituto de
+previdência, informar "Pró-Gestão, IPCA, política de investimentos, atuário" fez a IA escrever
+"Pró-Gestão" onde, sem a dica, até o modelo maior ouvia "projeção". Os mesmos dados já preenchem a ata (comissão, presentes, finalidade) e sugerem o
 número de pessoas para a identificação de falantes.
 
 **Correção automática (só com a sua autorização):** marcando "Autorizo corrigir palavras
@@ -107,6 +109,14 @@ também sai com as palavras em vermelho e clicáveis; a ata sai sem marcações.
 dicionário baixa ≈ 2 MB na primeira vez e roda à parte, sem atrasar a transcrição. Nos testes com
 fala sintetizada difícil, a marcação apontou a maioria das palavras erradas; algumas palavras
 certas também ficam vermelhas quando o som está ruim — é só ouvir e seguir.
+
+Quando mais de 15% das palavras ficam vermelhas, o painel avisa que o áudio é difícil para a
+qualidade usada e recomenda a **Máxima**. Em testes com gravações reais (audiência com fala
+espontânea e sotaque regional; reunião gravada baixo, com várias pessoas), o texto da Equilibrada
+diferiu de uma transcrição de referência (feita com o maior modelo do Whisper) em cerca de 1 de cada
+3 palavras, e o da Máxima em cerca de 1 de cada 5. Gravações baixas
+são ouvidas por inteiro (o app procura a fala pela voz, não pelo volume); aumentar o volume antes
+de transcrever não melhorou o resultado nos testes.
 
 **Horário de cada frase:** quando a IA devolve um trecho longo com várias frases, o app separa as
 frases e estima o início de cada uma pelo momento em que a voz recomeça depois de uma pausa — em

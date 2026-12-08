@@ -163,23 +163,20 @@ export function ataOpening(info: AtaInfo, recording: Recording): string {
   const president = members.find((p) => /presiden/i.test(p.role));
 
   const when = [dateInWords(info.date), info.startTime ? `às ${timeText(info.startTime)}` : ""].filter(Boolean).join(", ");
-  const first = [
-    when,
-    info.place.trim(),
-    members.length ? `reuniu-se a Comissão composta por ${joinList(members.map(personText))}` : "realizou-se",
-  ]
-    .filter(Boolean)
-    .join(", ");
-  const purpose = [
-    info.subject.trim() ? `para a realização de audiência de ${info.subject.trim()}` : "para a realização de audiência",
-    info.process.trim() ? `nos autos do ${info.process.trim()}` : "",
-  ]
-    .filter(Boolean)
-    .join(", ");
-  const paragraphs = [`${first}, ${purpose}.`];
+  const subject = midSentence(info.subject.trim());
+  const hearing = subject ? `audiência de ${subject}` : "audiência";
+  const process = info.process.trim() ? `, nos autos do ${info.process.trim()}` : "";
+  const intro = [when, info.place.trim()].filter(Boolean).join(", ");
+  // "…, reuniu-se a Comissão composta por …, para a realização de audiência de …" or, without a
+  // commission, "…, realizou-se audiência de …".
+  const first = members.length
+    ? `${intro ? `${intro}, ` : ""}reuniu-se a Comissão composta por ${joinList(members.map(personText))}, para a realização de ${hearing}${process}.`
+    : `${intro ? `${intro}, ` : ""}realizou-se ${hearing}${process}.`;
+  const paragraphs = [first];
 
   if (present.length) {
-    paragraphs.push(`Presentes, além dos membros da Comissão: ${joinList(present.map(personText))}.`);
+    const who = joinList(present.map(personText));
+    paragraphs.push(members.length ? `Presentes, além dos membros da Comissão: ${who}.` : `Presentes: ${who}.`);
   }
   const opener = president ? `Aberta a audiência pelo(a) Presidente, ${president.name.trim()}, ` : "Aberta a audiência, ";
   const file = recording.name ? ` (arquivo “${recording.name}”)` : "";
@@ -219,12 +216,18 @@ export function ataClosing(info: AtaInfo, recording: Recording): string {
 
   const secretary = filled(info.members).find((p) => p.name.trim() === info.secretary.trim()) ??
     filled(info.members).find((p) => /secret/i.test(p.role));
+  const signers = filled(info.members).length ? "pelos membros da Comissão e pelos presentes" : "pelos presentes";
   paragraphs.push(
     secretary
-      ? `E, para constar, eu, ${secretary.name.trim()}, ${secretary.role.trim() || "Secretário(a)"}, lavrei a presente ata, que vai assinada pelos membros da Comissão e pelos presentes.`
-      : "E, para constar, foi lavrada a presente ata, que vai assinada pelos membros da Comissão e pelos presentes.",
+      ? `E, para constar, eu, ${secretary.name.trim()}, ${secretary.role.trim() || "Secretário(a)"}, lavrei a presente ata, que vai assinada ${signers}.`
+      : `E, para constar, foi lavrada a presente ata, que vai assinada ${signers}.`,
   );
   return paragraphs.join("\n\n");
+}
+
+/** "Oitiva de testemunhas" inside a sentence becomes "oitiva de testemunhas" (acronyms such as "PAD" are kept). */
+function midSentence(s: string) {
+  return s.length > 1 && s[0] !== s[0]!.toLowerCase() && s[1] === s[1]!.toLowerCase() ? s[0]!.toLowerCase() + s.slice(1) : s;
 }
 
 function capitalize(s: string) {

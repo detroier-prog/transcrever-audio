@@ -324,15 +324,20 @@ export function splitSentences(segment: RawSegment, onsets: number[] = []): RawS
 /* How sure the speech AI was of each word                             */
 /* ------------------------------------------------------------------ */
 
-/** What the AI scored at one step: the chosen piece's log-probability and the best alternatives. */
-export type TokenStep = { logprob: number; alts: [token: number, logprob: number][] };
+/**
+ * What the AI scored at one step: the chosen piece's log-probability, the best alternatives and
+ * how likely a time mark (end of a sentence) was instead.
+ */
+export type TokenStep = { logprob: number; alts: [token: number, logprob: number][]; times?: number };
 
 /** Another word the AI considered for the same sound, and its log-probability. */
 export type Alternative = { word: string; logprob: number };
 
 /**
  * A recognized word: how sure the AI was of it (`prob`, 0–1, the certainty of its least certain
- * piece), its total log-probability, and other words it considered for that sound.
+ * piece — hesitating only between "Então" and "então", or about a comma or the end of a sentence
+ * before it, is not a doubt about the word), its total log-probability, and other words it
+ * considered for that sound.
  */
 export type WordInfo = { word: string; prob: number; logprob: number; alts: Alternative[] };
 
@@ -384,12 +389,21 @@ export function wordsFromTokens(
     if (!word) continue;
     let prob = 1;
     let logprob = 0;
-    for (const i of group) {
+    group.forEach((i, k) => {
       const step = steps[i];
-      if (!step || !Number.isFinite(step.logprob)) continue;
-      prob = Math.min(prob, Math.exp(step.logprob));
+      if (!step || !Number.isFinite(step.logprob)) return;
+      let same = Math.exp(step.logprob);
+      const chosen = piece(ids[k]!).trim().toLowerCase();
+      for (const [token, lp] of step.alts) {
+        const alt = piece(token).trim().toLowerCase();
+        // The same piece in other case, or (before the word) only punctuation.
+        if (alt === chosen || (k === 0 && !/[\p{L}\p{N}]/u.test(alt))) same += Math.exp(lp);
+      }
+      if (k === 0) same += step.times ?? 0;
+      prob = Math.min(prob, same);
       logprob += step.logprob;
-    }
+    });
+    prob = Math.min(1, prob);
     const alts = new Map<string, number>();
     const add = (ids: number[], total: number) => {
       const alt = core(decode(ids).trim());

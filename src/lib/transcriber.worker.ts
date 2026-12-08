@@ -545,7 +545,10 @@ class TimestampRules extends LogitsProcessor {
       }
       for (const a of alts) a[1] = (a[1] - max) * scale - norm;
     }
-    this.steps.push({ logprob, alts: alts.filter((a) => Number.isFinite(a[1])) });
+    // How likely a time (the end of a sentence) was here instead: not a doubt about the word.
+    let times = 0;
+    for (let i = this.timestampBegin; i < data.length; i++) times += Math.exp((data[i]! - max) * scale - norm);
+    this.steps.push({ logprob, alts: alts.filter((a) => Number.isFinite(a[1])), times });
   }
 
   get avgLogprob() {
